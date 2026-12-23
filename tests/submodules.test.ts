@@ -44,6 +44,7 @@ describe("submodules", () => {
       ...process.env,
       HOME: home,
       GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: join(root, "gitconfig"), // XDG_CONFIG_HOME would still find the real one
       GIT_CONFIG_COUNT: "3",
       GIT_CONFIG_KEY_0: "protocol.file.allow", GIT_CONFIG_VALUE_0: "always",
       GIT_CONFIG_KEY_1: "user.name", GIT_CONFIG_VALUE_1: "test",

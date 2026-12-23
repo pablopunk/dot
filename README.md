@@ -126,7 +126,9 @@ link."config/omarchy/themes" = "~/.config/omarchy/themes"   # a folder of repos
 - **Pull**: repos added on another machine are cloned, updated ones move to the new commit, and removed ones are put away in `.git/removed-submodules`.
 - **`dot -l` / `dot -i`**: missing repos are cloned before linking. Ones already there are never touched, so your local work is safe.
 
-Dot does this with git hooks, which it installs the first time you link or install in a dotfiles repo that contains other repos. It never replaces hooks of your own. A repo needs an `origin` remote to be saved, and any commits you make in it must be pushed for other machines to get them.
+Dot does this with git hooks, which it installs in your dotfiles repo the first time you link or install. It never replaces hooks of your own.
+
+A repo needs an `origin` remote to be saved, and commits you make in it must be pushed for other machines to get them. If a pull would move a repo off commits you haven't pushed, dot leaves it where it is and tells you.
 
 ### macOS defaults
 
