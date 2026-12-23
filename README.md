@@ -1,3 +1,4 @@
+<p align="center"><img src="assets/icon.png" width="128" height="128" alt="dot icon" /></p>
 
 # dot — all your computers in one repo
 
