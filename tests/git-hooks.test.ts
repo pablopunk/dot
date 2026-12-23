@@ -173,7 +173,7 @@ describe("git hooks", () => {
     git(b, "pull", "-q");
 
     const removed = join(b, ".git/removed-submodules");
-    const kept = join(removed, readdirSync(removed)[0]);
+    const kept = join(removed, readdirSync(removed)[0], "one");
     expect(git(kept, "rev-parse", "HEAD")).toBe(head);
     expect(git(kept, "status", "--porcelain")).toBe("");
 
@@ -250,7 +250,11 @@ describe("git hooks", () => {
     git(plugin, "submodule", "add", "-q", child, "free");
     git(plugin, "submodule", "add", "-q", child, "busy");
     git(plugin, "commit", "-qm", "children");
+    git(plugin, "submodule", "add", "-q", child, "gone");
+    git(plugin, "commit", "-qm", "gone");
     sync("one");
+    // Must not let git move nested repos on its own.
+    git(join(b, "themes/one"), "config", "submodule.recurse", "true");
 
     const busy = join(b, "themes/one/busy");
     writeFileSync(join(busy, "local"), "mine");
@@ -262,10 +266,33 @@ describe("git hooks", () => {
     bump((dir) => {
       git(join(dir, "free"), "pull", "-q");
       git(join(dir, "busy"), "pull", "-q");
+      git(dir, "rm", "-qf", "gone");
+      // A broken one must not stop the ones after it.
+      const sha = git(child, "rev-parse", "HEAD");
+      git(dir, "config", "-f", ".gitmodules", "submodule.aaa.path", "aaa");
+      git(dir, "config", "-f", ".gitmodules", "submodule.aaa.url", join(root, "missing"));
+      git(dir, "update-index", "--add", "--cacheinfo", `160000,${sha},aaa`);
+      mkdirSync(join(dir, "aaa"));
     });
-    expect(run(b, ["git", "pull"]).stderr).toContain("themes/one/busy has commits");
+    const { stderr } = run(b, ["git", "pull"]);
+    expect(stderr).toContain("themes/one/busy has commits");
+    expect(stderr).toContain("couldn't sync themes/one/aaa");
+    expect(existsSync(join(b, "themes/one/gone"))).toBe(false);
+    expect(readdirSync(join(b, ".git/removed-submodules"))).toHaveLength(1);
     expect(readFileSync(join(b, "themes/one/free/c"), "utf8")).toBe("2");
     expect(readFileSync(join(busy, "local"), "utf8")).toBe("mine");
+  });
+
+  test("explains a failed fetch and leaves the repo as it was", () => {
+    sync("one");
+    const theme = join(b, "themes/one");
+    const head = git(theme, "rev-parse", "HEAD");
+    git(theme, "remote", "set-url", "origin", join(root, "missing"));
+    bump((dir) => writeFileSync(join(dir, "v"), "3"));
+    const { stderr } = run(b, ["git", "pull"]);
+    expect(stderr).toContain("couldn't sync themes/one");
+    expect(stderr).toContain(join(root, "missing"));
+    expect(git(theme, "rev-parse", "HEAD")).toBe(head);
   });
 
   test("worktrees of a removed repo keep working", () => {
