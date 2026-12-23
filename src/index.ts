@@ -4,6 +4,7 @@ import { resolveComponentNames } from "./fuzzy";
 import { runInteractive } from "./interactive";
 import { installComponent, uninstallComponent } from "./installer";
 import { linkComponent } from "./submodules";
+import { installGitHooks, runGitHook } from "./git-hooks";
 import { runPostInstall, runPostLink } from "./hooks";
 import { exportDefaults, importDefaults } from "./defaults";
 import { selfUpgrade } from "./upgrade";
@@ -76,6 +77,13 @@ function warnNoInstallCommand(name: string): void {
 }
 
 export async function main(): Promise<void> {
+  // Internal: how the git hooks dot installs call back into it.
+  const hookFlag = process.argv.indexOf("--git-hook");
+  if (hookFlag !== -1) {
+    await runGitHook(process.argv[hookFlag + 1], process.argv.slice(hookFlag + 2));
+    return;
+  }
+
   const args = parseArgs(process.argv);
 
   if (args.mode === "meta") {
@@ -127,6 +135,7 @@ export async function main(): Promise<void> {
 
     const action = args.interactiveAction;
     const options = { dryRun: args.dryRun, verbose: args.verbose, interactive: true, report: true };
+    await installGitHooks(process.cwd(), options);
 
     for (const item of selected) {
       if (item.unavailable) continue;
@@ -203,6 +212,10 @@ export async function main(): Promise<void> {
     if (hasOnlyModifiers) {
       process.stderr.write(`${color("[error]", "red")} No actions specified. Use --help for usage.\n`);
       process.exit(1);
+    }
+
+    if (args.install.length > 0 || args.link.length > 0) {
+      await installGitHooks(process.cwd(), options);
     }
 
     const failures: string[] = [];

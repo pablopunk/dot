@@ -110,20 +110,23 @@ check = "test -d /Applications/Zed.app"   # shell command, exit 0 = installed
 
 Dot also auto-detects when all symlinks are already in place — no `check` needed for link-only components.
 
-### Git submodules
+### Repos inside your dotfiles
 
-Links can point at a submodule, a file inside one, or a directory that contains some. Dot clones the missing ones before linking:
-
-```bash
-git submodule add https://github.com/you/nvim config/nvim
-```
+Clone a theme, plugin or any other repo into your dotfiles and dot keeps it in sync across machines as a git submodule. You never run a submodule command:
 
 ```toml
 [neovim]
-link."config/nvim" = "~/.config/nvim"
+link."config/nvim" = "~/.config/nvim"          # a repo
+
+[omarchy]
+link."config/omarchy/themes" = "~/.config/omarchy/themes"   # a folder of repos
 ```
 
-Only submodules needed by the selected components are cloned. Ones already checked out are never updated, so your local work is safe.
+- **Commit**: new repos are saved with their URL, deleted ones are forgotten.
+- **Pull**: repos added on another machine are cloned, updated ones move to the new commit, and removed ones are put away in `.git/removed-submodules`.
+- **`dot -l` / `dot -i`**: missing repos are cloned before linking. Ones already there are never touched, so your local work is safe.
+
+Dot does this with git hooks, which it installs the first time you link or install in a dotfiles repo that contains other repos. It never replaces hooks of your own. A repo needs an `origin` remote to be saved, and any commits you make in it must be pushed for other machines to get them.
 
 ### macOS defaults
 

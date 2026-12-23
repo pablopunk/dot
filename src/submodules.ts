@@ -1,29 +1,8 @@
 import { color } from "./ui";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { join, posix } from "node:path";
+import { git, listSubmodules } from "./git";
 import { createLinks, type LinkResult, type RunOptions } from "./linker";
-
-async function git(cwd: string, args: string[]): Promise<{ exitCode: number; stdout: string; stderr: string }> {
-  // git and ssh prompt for credentials on the controlling terminal, never on stdin,
-  // so stdin is left untouched for whoever is piping into dot.
-  const child = Bun.spawn(["git", ...args], { cwd, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
-  const [exitCode, stdout, stderr] = await Promise.all([
-    child.exited,
-    new Response(child.stdout).text(),
-    new Response(child.stderr).text(),
-  ]);
-  return { exitCode, stdout, stderr };
-}
-
-/** Submodule paths recorded in the index, relative to `dir`. Empty if `dir` is not in a git repo. */
-async function listSubmodules(dir: string): Promise<string[]> {
-  const { exitCode, stdout } = await git(dir, ["ls-files", "--stage", "-z"]);
-  if (exitCode !== 0) return [];
-  return stdout
-    .split("\0")
-    .filter((entry) => entry.startsWith("160000 "))
-    .map((entry) => entry.slice(entry.indexOf("\t") + 1));
-}
 
 function normalizeSource(src: string): string {
   return posix.normalize(src).replace(/\/+$/, "") || ".";
