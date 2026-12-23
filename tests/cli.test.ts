@@ -153,6 +153,27 @@ describe("parseArgs", () => {
     expect(result.verbose).toBe(true);
   });
 
+  test("bare name → direct install", () => {
+    const result = parseArgs(["dot", "omarchy"]);
+    expect(result.mode).toBe("direct");
+    expect(result.install).toEqual(["omarchy"]);
+  });
+
+  test("multiple bare names → multiple installs", () => {
+    const result = parseArgs(["dot", "omarc", "neovi"]);
+    expect(result.mode).toBe("direct");
+    expect(result.install).toEqual(["omarc", "neovi"]);
+  });
+
+  test("bare names mix with flags and modifiers", () => {
+    const result = parseArgs(["dot", "-v", "omarchy", "-l", "git", "--dry-run", "neovim"]);
+    expect(result.mode).toBe("direct");
+    expect(result.install).toEqual(["omarchy", "neovim"]);
+    expect(result.link).toEqual(["git"]);
+    expect(result.verbose).toBe(true);
+    expect(result.dryRun).toBe(true);
+  });
+
   test("--install without value throws", () => {
     expect(() => parseArgs(["dot", "--install"])).toThrow();
   });

@@ -141,6 +141,11 @@ export function parseArgs(argv: string[]): ParsedArgs {
           result.verbose = true;
         }
       }
+    } else {
+      // Bare names are shorthand for --install: `dot omarchy neovim` runs the
+      // full setup (install, defaults, link, postinstall, postlink) for each.
+      result.install.push(arg);
+      hasAction = true;
     }
 
     i++;
