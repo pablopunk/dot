@@ -1,5 +1,6 @@
+<p align="center"><img src="assets/icon.png" width="128" height="128" alt="dot icon" /></p>
 
-# dot — all your computers in one repo
+# dot: all your computers in one repo
 
 > Single binary, zero dependencies, one config file
 
@@ -8,13 +9,13 @@
 
 ## Highlights
 
-- **Zero dependencies** — compiled binary, nothing else to install
-- **Cross-platform** — macOS, Linux, Windows
-- **Interactive** — run `dot` and pick what you want from a checklist
-- **Scriptable** — `dot -i git -l zsh -v` for automation and LLMs
-- **Install anything** — brew, apt, pacman, paru, curl, cargo, any shell command
-- **Idempotent** — run it twice, nothing breaks
-- **macOS defaults** — export/import GUI app settings
+- **Zero dependencies**: compiled binary, nothing else to install
+- **Cross-platform**: macOS, Linux, Windows
+- **Interactive**: run `dot` and pick what you want from a checklist
+- **Scriptable**: `dot -i git -l zsh -v` for automation and LLMs
+- **Install anything**: brew, apt, pacman, paru, curl, cargo, any shell command
+- **Idempotent**: run it twice, nothing breaks
+- **macOS defaults**: export/import GUI app settings
 
 ## Installation
 
@@ -108,7 +109,7 @@ install.brew = "brew install zed"
 check = "test -d /Applications/Zed.app"   # shell command, exit 0 = installed
 ```
 
-Dot also auto-detects when all symlinks are already in place — no `check` needed for link-only components.
+Dot also auto-detects when all symlinks are already in place, so no `check` is needed for link-only components.
 
 ### Repos inside your dotfiles
 
@@ -165,6 +166,7 @@ dot --postlink ssh       # run postlink hook only
 
 ```bash
 dot                          # interactive checklist (default)
+dot omarchy neovim            # full setup for each (same as -i omarchy -i neovim)
 dot --install                 # interactive install mode
 dot --uninstall               # interactive uninstall mode
 dot --link                    # interactive link mode
@@ -185,9 +187,11 @@ dot --version                # version
 
 All action flags are composable. Execution order is: uninstall → install → defaults → link → postinstall → postlink.
 
+Bare names are shorthand for `-i`: `dot omarc neovi` runs install → defaults → link → postinstall → postlink for every match.
+
 Fuzzy matching: `dot -i nvim` matches `neovim` too.
 
-Output is silent by default — use `-v` for verbose. In a TTY, package managers get real stdin for interactive prompts. When piped, stdin is closed for non-interactive use.
+Output is silent by default. Use `-v` for verbose. In a TTY, package managers get real stdin for interactive prompts. When piped, stdin is closed for non-interactive use.
 
 ## Examples
 
