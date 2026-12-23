@@ -98,9 +98,9 @@ async function operationInProgress(root: string): Promise<boolean> {
     .some((name) => existsSync(join(stdout.trim(), name)));
 }
 
-/** Whether `sha` is part of something fetched from the remote: a branch or a release tag. */
-async function isPublished(dir: string, sha: string): Promise<boolean> {
-  const { stdout } = await git(dir, ["for-each-ref", "--contains", sha, "--count=1", "refs/remotes", "refs/tags"], ISOLATED);
+/** Whether a ref under one of `namespaces` contains `sha`. */
+async function isContainedIn(dir: string, sha: string, ...namespaces: string[]): Promise<boolean> {
+  const { stdout } = await git(dir, ["for-each-ref", "--contains", sha, "--count=1", ...namespaces], ISOLATED);
   return stdout.trim() !== "";
 }
 
@@ -152,8 +152,9 @@ async function registerRepos(root: string): Promise<void> {
     }
     log(`saved ${path}`);
 
-    if (!(await isPublished(dir, sha))) {
-      warn(`${path} has unpushed commits, push them or other machines can't clone it`);
+    // A tag proves nothing here: it may exist only on this machine.
+    if (!(await isContainedIn(dir, sha, "refs/remotes"))) {
+      warn(`${path} seems to have unpushed commits, push them or other machines can't clone it`);
     }
   }
 }
@@ -298,8 +299,8 @@ async function updateRepo(
 
   const head = (await git(dir, ["rev-parse", "HEAD"], ISOLATED)).stdout.trim();
   if (head === newSha) return;
-  // Moving off commits that exist nowhere else could lose them.
-  if (head !== oldSha && !(await isPublished(dir, head))) {
+  // Moving off commits that no remote branch or tag holds on to could lose them.
+  if (head !== oldSha && !(await isContainedIn(dir, head, "refs/remotes", "refs/tags"))) {
     warn(`${label} has commits you haven't pushed, so it wasn't updated`);
     return;
   }

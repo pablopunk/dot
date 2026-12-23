@@ -468,6 +468,17 @@ describe("git hooks", () => {
     expect(readFileSync(join(b, "themes/two/v"), "utf8")).toBe("2");
   });
 
+  test("warns about unpushed commits, even if a local tag has them", () => {
+    install(a, "one");
+    dot(a, "-l", "themes");
+    const theme = join(a, "themes/one");
+    git(theme, "commit", "-q", "--allow-empty", "-m", "local");
+    git(theme, "tag", "v-local");
+    const { stderr } = run(a, ["git", "commit", "--allow-empty", "-m", "x"]);
+    expect(stderr).toContain("saved themes/one");
+    expect(stderr).toContain("unpushed commits");
+  });
+
   test("a repo without a usable remote is reported and does not block the commit", () => {
     install(a, "one");
     dot(a, "-l", "themes");
