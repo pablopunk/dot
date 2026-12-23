@@ -55,24 +55,39 @@ export function publishableUrl(raw: string): string | null {
 }
 
 /**
- * Applies `edits` (`git config` arguments) to .gitmodules both in the index and in the
- * working tree, so unstaged changes the user has in the file stay unstaged.
+ * Applies `edits` (`git config` arguments) to .gitmodules, and optionally records a
+ * submodule commit. The index gets everything or nothing: throws if any part fails.
+ * The working tree file is edited separately, so the user's unstaged changes stay unstaged.
  */
-async function editGitmodules(root: string, edits: string[][]): Promise<void> {
+async function updateGitmodules(root: string, edits: string[][], gitlink?: { path: string; sha: string }): Promise<void> {
+  const must = async (args: string[]) => {
+    const result = await git(root, args);
+    if (result.exitCode !== 0) throw new Error(result.stderr.trim() || `git ${args[0]} failed`);
+    return result.stdout.trim();
+  };
+
   const tmp = mkdtempSync(join(tmpdir(), "dot-gitmodules-"));
   try {
     const staged = join(tmp, "gitmodules");
     const current = await git(root, ["cat-file", "blob", ":.gitmodules"]);
     writeFileSync(staged, current.exitCode === 0 ? current.stdout : "");
-    for (const edit of edits) {
-      await git(root, ["config", "-f", staged, ...edit]);
-      await git(root, ["config", "-f", ".gitmodules", ...edit]);
-    }
-    const blob = await git(root, ["hash-object", "-w", "--no-filters", staged]);
-    if (blob.exitCode !== 0) throw new Error(blob.stderr.trim());
-    await git(root, ["update-index", "--add", "--cacheinfo", `100644,${blob.stdout.trim()},.gitmodules`]);
+    for (const edit of edits) await must(["config", "-f", staged, ...edit]);
+    const blob = await must(["hash-object", "-w", "--no-filters", staged]);
+    await must([
+      "update-index", "--add", "--cacheinfo", `100644,${blob},.gitmodules`,
+      ...(gitlink ? ["--cacheinfo", `160000,${gitlink.sha},${gitlink.path}`] : []),
+    ]);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
+  }
+
+  for (const edit of edits) {
+    const { exitCode } = await git(root, ["config", "-f", ".gitmodules", ...edit]);
+    // A section to remove may already be gone from the working tree.
+    if (exitCode !== 0 && edit[0] !== "--remove-section") {
+      warn(".gitmodules was committed correctly, but your copy has other edits and couldn't be updated");
+      return;
+    }
   }
 }
 
@@ -91,12 +106,15 @@ async function isPublished(dir: string, sha: string): Promise<boolean> {
 async function registerRepos(root: string): Promise<void> {
   const gitlinks = await submoduleCommits(root);
   const declared = await declaredSubmodules(root);
-  const edits: string[][] = [];
 
   for (const [name, path] of declared) {
     if (gitlinks.has(path) || existsSync(join(root, path, ".git"))) continue;
-    edits.push(["--remove-section", `submodule.${name}`]);
-    log(`forgot ${path}`);
+    try {
+      await updateGitmodules(root, [["--remove-section", `submodule.${name}`]]);
+      log(`forgot ${path}`);
+    } catch (e: any) {
+      warn(`couldn't forget ${path}: ${e.message}`);
+    }
   }
 
   const known = new Set(declared.values());
@@ -119,21 +137,23 @@ async function registerRepos(root: string): Promise<void> {
       const head = await git(dir, ["rev-parse", "--verify", "-q", "HEAD"], ISOLATED);
       if (head.exitCode !== 0) continue;
       sha = head.stdout.trim();
-      const added = await git(root, ["update-index", "--add", "--cacheinfo", `160000,${sha},${path}`]);
-      if (added.exitCode !== 0) {
-        warn(`couldn't save ${path}: ${added.stderr.trim()}`);
-        continue;
-      }
     }
-    edits.push([`submodule.${path}.path`, path], [`submodule.${path}.url`, url]);
+    try {
+      await updateGitmodules(
+        root,
+        [[`submodule.${path}.path`, path], [`submodule.${path}.url`, url]],
+        { path, sha }
+      );
+    } catch (e: any) {
+      warn(`couldn't save ${path}, other machines won't get it: ${e.message}`);
+      continue;
+    }
     log(`saved ${path}`);
 
     if (!(await isPublished(dir, sha))) {
       warn(`${path} has unpushed commits, push them or other machines can't clone it`);
     }
   }
-
-  if (edits.length > 0) await editGitmodules(root, edits);
 }
 
 /** The commit the current branch was on before the merge or rebase that just finished. */
@@ -148,60 +168,113 @@ async function previousTip(root: string): Promise<string | null> {
   return orig.exitCode === 0 ? orig.stdout.trim() : null;
 }
 
-/** Moves git metadata kept in the outer repo's .git/modules back inside `dir`. */
-async function makeStandalone(dir: string): Promise<void> {
+/**
+ * Moves git metadata kept in the outer repo's .git/modules back inside `dir`, so the
+ * folder works on its own. Returns the path of every repo in it, itself included.
+ */
+async function makeStandalone(dir: string): Promise<string[]> {
+  const repos = [""];
   for (const nested of await listSubmodules(dir, ISOLATED)) {
-    if (existsSync(join(dir, nested, ".git"))) await makeStandalone(join(dir, nested));
+    if (!existsSync(join(dir, nested, ".git"))) continue;
+    repos.push(...(await makeStandalone(join(dir, nested))).map((repo) => join(nested, repo)));
   }
+
   const dotGit = join(dir, ".git");
-  if (!statSync(dotGit).isFile()) return;
+  if (!statSync(dotGit).isFile()) return repos;
   const { stdout } = await git(dir, ["rev-parse", "--absolute-git-dir"], ISOLATED);
   const gitDir = stdout.trim();
-  if (!/[\\/]modules[\\/]/.test(gitDir)) return; // a worktree of some other repo
-  await git(dir, ["config", "-f", join(gitDir, "config"), "--unset", "core.worktree"], ISOLATED);
+  if (!/[\\/]modules[\\/]/.test(gitDir)) return repos; // a worktree of some other repo
+
+  const pointer = readFileSync(dotGit);
   rmSync(dotGit);
-  renameSync(gitDir, dotGit);
+  try {
+    renameSync(gitDir, dotGit);
+  } catch (e) {
+    writeFileSync(dotGit, pointer);
+    throw e;
+  }
+  // From the parent folder: git won't even start in `dir` while core.worktree is stale.
+  await git(dirname(dir), ["config", "-f", join(dotGit, "config"), "--unset", "core.worktree"], ISOLATED);
+  return repos;
+}
+
+/** Puts away a submodule that a pull removed. */
+async function removeRepo(root: string, path: string, base: string): Promise<void> {
+  // Git leaves the folder behind and the next commit would save it again.
+  // Move it rather than delete it, in case it has local work.
+  const { stdout: gitDir } = await git(root, ["rev-parse", "--absolute-git-dir"]);
+  const kept = join(gitDir.trim(), "removed-submodules", `${basename(path)}.${Date.now()}`);
+  mkdirSync(dirname(kept), { recursive: true });
+  const repos = await makeStandalone(join(root, path));
+  renameSync(join(root, path), kept);
+  // Worktrees made from these repos still point at the old location.
+  for (const repo of repos) await git(join(kept, repo), ["worktree", "repair"], ISOLATED);
+  // Forget its local settings too, or adding it again later would reuse the old URL.
+  for (const [name, declaredPath] of await declaredSubmodules(root, base)) {
+    if (declaredPath === path) await git(root, ["config", "--remove-section", `submodule.${name}`]);
+  }
+  log(`removed ${path} (kept in ${kept})`);
+}
+
+/**
+ * Brings the submodule at `path` of the repo `parent` from commit `oldSha` to `newSha`,
+ * without ever dropping local work: unpushed commits, edits or ignored files.
+ */
+async function updateRepo(parent: string, path: string, oldSha: string | undefined, newSha: string, label = path): Promise<void> {
+  const dir = join(parent, path);
+  if (!existsSync(join(dir, ".git"))) {
+    log(`cloning ${label}`);
+    const { exitCode, stderr } = await git(parent, ["submodule", "update", "--init", "--recursive", "--", path], ISOLATED);
+    if (exitCode !== 0) throw new Error(stderr.trim());
+    return;
+  }
+
+  const head = (await git(dir, ["rev-parse", "HEAD"], ISOLATED)).stdout.trim();
+  if (head === newSha) return;
+  // Moving off commits that exist nowhere else could lose them.
+  if (head !== oldSha && !(await isPublished(dir, head))) {
+    warn(`${label} has commits you haven't pushed, so it wasn't updated`);
+    return;
+  }
+
+  log(`updating ${label}`);
+  const hasCommit = async () => (await git(dir, ["cat-file", "-e", `${newSha}^{commit}`], ISOLATED)).exitCode === 0;
+  if (!(await hasCommit())) await git(dir, ["fetch", "-q", "origin"], ISOLATED);
+  if (!(await hasCommit())) await git(dir, ["fetch", "-q", "origin", newSha], ISOLATED);
+
+  // Not `git submodule update`: it overwrites ignored files and moves nested repos unchecked.
+  const before = await submoduleCommits(dir, ISOLATED);
+  const { exitCode, stderr } = await git(dir, ["checkout", "-q", "--detach", "--no-overwrite-ignore", newSha], ISOLATED);
+  if (exitCode !== 0) throw new Error(stderr.trim());
+  for (const [nested, sha] of await submoduleCommits(dir, ISOLATED)) {
+    if (before.get(nested) === sha && existsSync(join(dir, nested, ".git"))) continue;
+    await updateRepo(dir, nested, before.get(nested), sha, `${label}/${nested}`);
+  }
 }
 
 /** Applies the submodule changes between `base` and HEAD. Other submodules are left alone. */
 async function applyPulledRepos(root: string, base: string | null): Promise<void> {
-  if (!base) return;
-  const { exitCode, stdout } = await git(root, ["diff", "--raw", "--no-renames", "--no-abbrev", "-z", base, "HEAD"]);
-  if (exitCode !== 0) return;
+  const head = (await git(root, ["rev-parse", "HEAD"])).stdout.trim();
+  if (!base || base === head) {
+    if ((await listSubmodules(root)).length > 0) {
+      warn("couldn't tell what changed, so repos inside your dotfiles weren't updated. Run git submodule update to do it yourself");
+    }
+    return;
+  }
+  const { stdout } = await git(root, ["diff", "--raw", "--no-renames", "--no-abbrev", "-z", base, "HEAD"]);
 
   const fields = stdout.split("\0");
   for (let i = 0; i + 1 < fields.length; i += 2) {
     const [oldMode, newMode, oldSha, newSha] = fields[i].slice(1).split(" ");
     const path = fields[i + 1];
-    const dir = join(root, path);
-    const populated = existsSync(join(dir, ".git"));
-
-    if (newMode === "160000") {
-      if (populated) {
-        const head = (await git(dir, ["rev-parse", "HEAD"], ISOLATED)).stdout.trim();
-        if (head === newSha) continue;
-        // Moving off commits that exist nowhere else could lose them.
-        if (head !== oldSha && !(await isPublished(dir, head))) {
-          warn(`${path} has commits you haven't pushed, so it wasn't updated`);
-          continue;
-        }
+    try {
+      if (newMode === "160000") {
+        await updateRepo(root, path, oldSha, newSha);
+      } else if (oldMode === "160000" && newMode === "000000" && existsSync(join(root, path, ".git"))) {
+        await removeRepo(root, path, base);
       }
-      log(`updating ${path}`);
-      const { exitCode, stderr } = await git(root, ["submodule", "update", "--init", "--recursive", "--", path]);
-      if (exitCode !== 0) log(`${color("[error]", "red")} couldn't update ${path}: ${stderr.trim()}`);
-    } else if (oldMode === "160000" && newMode === "000000" && populated) {
-      // Git leaves the folder behind and the next commit would save it again.
-      // Move it rather than delete it, in case it has local work.
-      const { stdout: gitDir } = await git(root, ["rev-parse", "--absolute-git-dir"]);
-      const kept = join(gitDir.trim(), "removed-submodules", `${basename(path)}.${Date.now()}`);
-      mkdirSync(dirname(kept), { recursive: true });
-      await makeStandalone(dir);
-      renameSync(dir, kept);
-      // Forget its local settings too, or adding it again later would reuse the old URL.
-      for (const [name, declaredPath] of await declaredSubmodules(root, base)) {
-        if (declaredPath === path) await git(root, ["config", "--remove-section", `submodule.${name}`]);
-      }
-      log(`removed ${path} (kept in ${kept})`);
+    } catch (e: any) {
+      log(`${color("[error]", "red")} couldn't sync ${path}: ${e.message}`);
     }
   }
 }
@@ -218,8 +291,9 @@ export async function runGitHook(hook: string | undefined, args: string[]): Prom
       await registerRepos(root);
     } else if (hook === "post-commit") {
       // Finishing a merge that had conflicts is a commit: git doesn't run post-merge for it.
-      const merged = await git(root, ["rev-parse", "-q", "--verify", "HEAD^2"]);
-      if (merged.exitCode === 0) await applyPulledRepos(root, "HEAD^1");
+      // The reflog tells it apart from amending a merge, which must not move anything.
+      const { stdout } = await git(root, ["reflog", "-1", "--format=%gs", "HEAD"]);
+      if (stdout.startsWith("commit (merge)")) await applyPulledRepos(root, "HEAD^1");
     } else if ((hook === "post-merge" && args[0] !== "1") || (hook === "post-rewrite" && args[0] === "rebase")) {
       // post-merge gets "1" for a squash, which doesn't move the branch.
       await applyPulledRepos(root, await previousTip(root));

@@ -208,6 +208,116 @@ describe("git hooks", () => {
     });
   }
 
+  /** Adds a commit to the published plugin and moves machine A's copy to it. */
+  function bump(change: (plugin: string) => void) {
+    const plugin = join(root, "plugin");
+    change(plugin);
+    git(plugin, "add", "-A", "-f");
+    git(plugin, "commit", "-qm", "bump");
+    git(join(a, "themes/one"), "pull", "-q");
+    publish(a);
+  }
+
+  test("a pull does not overwrite ignored files or uncommitted edits", () => {
+    const plugin = join(root, "plugin");
+    writeFileSync(join(plugin, ".gitignore"), "ignored");
+    git(plugin, "add", ".");
+    git(plugin, "commit", "-qm", "ignore");
+    sync("one");
+    const theme = join(b, "themes/one");
+    const head = git(theme, "rev-parse", "HEAD");
+
+    writeFileSync(join(theme, "ignored"), "mine");
+    bump((dir) => writeFileSync(join(dir, "ignored"), "upstream"));
+    expect(run(b, ["git", "pull"]).stderr).toContain("couldn't sync themes/one");
+    expect(readFileSync(join(theme, "ignored"), "utf8")).toBe("mine");
+    expect(git(theme, "rev-parse", "HEAD")).toBe(head);
+
+    rmSync(join(theme, "ignored"));
+    writeFileSync(join(theme, "v"), "mine");
+    bump((dir) => writeFileSync(join(dir, "v"), "upstream"));
+    run(b, ["git", "pull"]);
+    expect(readFileSync(join(theme, "v"), "utf8")).toBe("mine");
+  });
+
+  test("updates nested repos, except ones with unpushed commits", () => {
+    const child = join(root, "child");
+    git(root, "init", "-q", child);
+    writeFileSync(join(child, "c"), "1");
+    git(child, "add", ".");
+    git(child, "commit", "-qm", "1");
+    const plugin = join(root, "plugin");
+    git(plugin, "submodule", "add", "-q", child, "free");
+    git(plugin, "submodule", "add", "-q", child, "busy");
+    git(plugin, "commit", "-qm", "children");
+    sync("one");
+
+    const busy = join(b, "themes/one/busy");
+    writeFileSync(join(busy, "local"), "mine");
+    git(busy, "add", ".");
+    git(busy, "commit", "-qm", "local");
+
+    writeFileSync(join(child, "c"), "2");
+    git(child, "commit", "-qam", "2");
+    bump((dir) => {
+      git(join(dir, "free"), "pull", "-q");
+      git(join(dir, "busy"), "pull", "-q");
+    });
+    expect(run(b, ["git", "pull"]).stderr).toContain("themes/one/busy has commits");
+    expect(readFileSync(join(b, "themes/one/free/c"), "utf8")).toBe("2");
+    expect(readFileSync(join(busy, "local"), "utf8")).toBe("mine");
+  });
+
+  test("worktrees of a removed repo keep working", () => {
+    sync("one");
+    const worktree = join(root, "worktree");
+    git(join(b, "themes/one"), "worktree", "add", "-q", "-b", "local", worktree);
+    rmSync(join(a, "themes/one"), { recursive: true });
+    publish(a);
+    git(b, "pull", "-q");
+    expect(existsSync(join(b, "themes/one"))).toBe(false);
+    expect(git(worktree, "status", "--porcelain")).toBe("");
+    expect(git(worktree, "branch", "--show-current")).toBe("local");
+  });
+
+  test("amending a merge does not move repos", () => {
+    sync("one");
+    git(a, "checkout", "-qb", "side");
+    git(join(a, "themes/one"), "checkout", "-q", "HEAD~1");
+    commit(a);
+    git(a, "checkout", "-q", "-");
+    git(a, "merge", "-q", "--no-ff", "-m", "merge", "side");
+    const theme = join(a, "themes/one");
+    git(theme, "checkout", "-q", "origin/HEAD");
+    const head = git(theme, "rev-parse", "HEAD");
+    git(a, "commit", "-q", "--amend", "-m", "renamed");
+    expect(git(theme, "rev-parse", "HEAD")).toBe(head);
+  });
+
+  test("does not claim to have saved a repo when .gitmodules is broken", () => {
+    sync();
+    writeFileSync(join(a, ".gitmodules"), "[unterminated");
+    git(a, "add", ".gitmodules");
+    install(a, "one");
+    const result = run(a, ["git", "commit", "-m", "x"]);
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr).toContain("couldn't save themes/one");
+    expect(result.stderr).not.toContain("saved themes/one");
+    expect(submodules(a)).toEqual([]);
+  });
+
+  test("says so when it can't tell what a rebase changed", () => {
+    sync("one");
+    git(join(a, "themes/one"), "checkout", "-q", "HEAD~1");
+    publish(a);
+    commit(b);
+    git(b, "config", "core.logAllRefUpdates", "false");
+    git(b, "reflog", "drop", git(b, "symbolic-ref", "HEAD"));
+    git(b, "fetch", "-q");
+    const result = run(b, ["git", "rebase", "--exec", "git reset --soft HEAD", "origin/HEAD"]);
+    expect(result.stderr).toContain("couldn't tell what changed");
+  });
+
   test("does not depend on ORIG_HEAD after a rebase", () => {
     sync();
     install(a, "one");
