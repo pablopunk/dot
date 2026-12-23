@@ -4,7 +4,7 @@ import { resolveComponentNames } from "./fuzzy";
 import { runInteractive } from "./interactive";
 import { installComponent, uninstallComponent } from "./installer";
 import { linkComponent } from "./submodules";
-import { installGitHooks, runGitHook } from "./git-hooks";
+import { setUpRepoSync, runGitHook } from "./git-hooks";
 import { runPostInstall, runPostLink } from "./hooks";
 import { exportDefaults, importDefaults } from "./defaults";
 import { selfUpgrade } from "./upgrade";
@@ -135,7 +135,7 @@ export async function main(): Promise<void> {
 
     const action = args.interactiveAction;
     const options = { dryRun: args.dryRun, verbose: args.verbose, interactive: true, report: true };
-    await installGitHooks(process.cwd(), options);
+    await setUpRepoSync(process.cwd(), options);
 
     for (const item of selected) {
       if (item.unavailable) continue;
@@ -215,7 +215,7 @@ export async function main(): Promise<void> {
     }
 
     if (args.install.length > 0 || args.link.length > 0) {
-      await installGitHooks(process.cwd(), options);
+      await setUpRepoSync(process.cwd(), options);
     }
 
     const failures: string[] = [];

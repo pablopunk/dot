@@ -1,7 +1,7 @@
 import { color } from "./ui";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { git, listSubmodules, submoduleCommits } from "./git";
 import type { RunOptions } from "./linker";
 
@@ -216,13 +216,62 @@ async function removeRepo(parent: string, path: string, base: string, trash: str
   log(`removed ${label} (kept in ${kept})`);
 }
 
+/** An update that failed, to be tried again. `parent` is relative to the dotfiles repo. */
+interface PendingUpdate {
+  parent: string;
+  path: string;
+  from?: string;
+  to: string;
+}
+
+interface SyncContext {
+  root: string;
+  trash: string;
+  failed: PendingUpdate[];
+}
+
 /** Runs `sync` for one repo, so that its failure doesn't stop the others. */
-async function attempt(label: string, sync: () => Promise<void>): Promise<void> {
+async function attempt(label: string, sync: () => Promise<void>): Promise<boolean> {
   try {
     await sync();
+    return true;
   } catch (e: any) {
     log(`${color("[error]", "red")} couldn't sync ${label}: ${e.message}`);
+    return false;
   }
+}
+
+/** Updates one repo, remembering it for later if it fails. */
+async function tryUpdate(ctx: SyncContext, parent: string, path: string, from: string | undefined, to: string): Promise<void> {
+  const label = join(relative(ctx.root, parent), path);
+  if (await attempt(label, () => updateRepo(ctx, parent, path, from, to, label))) return;
+  ctx.failed.push({ parent: relative(ctx.root, parent), path, from, to });
+  log(`dot will try ${label} again on your next pull, link or install`);
+}
+
+/** Runs `work`, then retries the updates that failed in earlier syncs and saves what still fails. */
+async function withRetries(root: string, work: (ctx: SyncContext) => Promise<void>): Promise<void> {
+  const gitDir = (await git(root, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
+  const file = join(gitDir, "dot-pending-repos.json");
+  let pending: PendingUpdate[] = [];
+  if (existsSync(file)) {
+    try {
+      pending = JSON.parse(readFileSync(file, "utf8"));
+    } catch {} // a truncated file: nothing to retry
+  }
+
+  const ctx: SyncContext = { root, trash: join(gitDir, "removed-submodules"), failed: [] };
+  await work(ctx);
+  for (const { parent, path, from, to } of pending) {
+    if (ctx.failed.some((f) => f.parent === parent && f.path === path)) continue;
+    const dir = join(root, parent);
+    // Only if that commit is still the one we should be on.
+    if (!existsSync(dir) || (await submoduleCommits(dir, ISOLATED)).get(path) !== to) continue;
+    await tryUpdate(ctx, dir, path, from, to);
+  }
+
+  if (ctx.failed.length > 0) writeFileSync(file, JSON.stringify(ctx.failed));
+  else rmSync(file, { force: true });
 }
 
 /**
@@ -230,7 +279,7 @@ async function attempt(label: string, sync: () => Promise<void>): Promise<void> 
  * without ever dropping local work: unpushed commits, edits or ignored files.
  */
 async function updateRepo(
-  parent: string, path: string, oldSha: string | undefined, newSha: string, trash: string, label = path
+  ctx: SyncContext, parent: string, path: string, oldSha: string | undefined, newSha: string, label: string
 ): Promise<void> {
   const dir = join(parent, path);
   if (!existsSync(join(dir, ".git"))) {
@@ -268,12 +317,11 @@ async function updateRepo(
 
   for (const nested of before.keys()) {
     if (after.has(nested) || !existsSync(join(dir, nested, ".git"))) continue;
-    await attempt(`${label}/${nested}`, () => removeRepo(dir, nested, head, trash, `${label}/${nested}`));
+    await attempt(`${label}/${nested}`, () => removeRepo(dir, nested, head, ctx.trash, `${label}/${nested}`));
   }
   for (const [nested, sha] of after) {
     if (before.get(nested) === sha && existsSync(join(dir, nested, ".git"))) continue;
-    await attempt(`${label}/${nested}`, () =>
-      updateRepo(dir, nested, before.get(nested), sha, trash, `${label}/${nested}`));
+    await tryUpdate(ctx, dir, nested, before.get(nested), sha);
   }
 }
 
@@ -286,20 +334,20 @@ async function applyPulledRepos(root: string, base: string | null): Promise<void
     }
     return;
   }
-  const { stdout: gitDir } = await git(root, ["rev-parse", "--absolute-git-dir"]);
-  const trash = join(gitDir.trim(), "removed-submodules");
   const { stdout } = await git(root, ["diff", "--raw", "--no-renames", "--no-abbrev", "-z", base, "HEAD"]);
 
-  const fields = stdout.split("\0");
-  for (let i = 0; i + 1 < fields.length; i += 2) {
-    const [oldMode, newMode, oldSha, newSha] = fields[i].slice(1).split(" ");
-    const path = fields[i + 1];
-    if (newMode === "160000") {
-      await attempt(path, () => updateRepo(root, path, oldSha, newSha, trash));
-    } else if (oldMode === "160000" && newMode === "000000" && existsSync(join(root, path, ".git"))) {
-      await attempt(path, () => removeRepo(root, path, base, trash));
+  await withRetries(root, async (ctx) => {
+    const fields = stdout.split("\0");
+    for (let i = 0; i + 1 < fields.length; i += 2) {
+      const [oldMode, newMode, oldSha, newSha] = fields[i].slice(1).split(" ");
+      const path = fields[i + 1];
+      if (newMode === "160000") {
+        await tryUpdate(ctx, root, path, oldSha, newSha);
+      } else if (oldMode === "160000" && newMode === "000000" && existsSync(join(root, path, ".git"))) {
+        await attempt(path, () => removeRepo(root, path, base, ctx.trash));
+      }
     }
-  }
+  });
 }
 
 /** Entry point for the installed hooks. Never throws: dot must not block a commit or a pull. */
@@ -342,15 +390,26 @@ ${command.map(quote).join(" ")} --git-hook ${hook} "$@" || true
 `;
 }
 
-/**
- * Installs dot's git hooks. This happens even before the dotfiles contain other repos,
- * so that the first one added on another machine arrives with a pull.
- */
-export async function installGitHooks(dir: string, options: RunOptions): Promise<void> {
+/** Gets the dotfiles repo at `dir` ready to sync the repos inside it. */
+export async function setUpRepoSync(dir: string, options: RunOptions): Promise<void> {
   if (options.dryRun || !Bun.which("git")) return;
   const top = await git(dir, ["rev-parse", "--show-toplevel"]);
   if (top.exitCode !== 0) return;
   const root = top.stdout.trim();
+  try {
+    await installGitHooks(root);
+    await withRetries(root, async () => {});
+  } catch (e: any) {
+    // Linking and installing still work without it.
+    warn(`couldn't set up syncing for repos inside your dotfiles: ${e.message}`);
+  }
+}
+
+/**
+ * Installs dot's git hooks. This happens even before the dotfiles contain other repos,
+ * so that the first one added on another machine arrives with a pull.
+ */
+async function installGitHooks(root: string): Promise<void> {
   const hasRepos = (await listSubmodules(root)).length > 0 || (await untrackedRepos(root)).length > 0;
 
   if ((await git(root, ["config", "--get", "core.hooksPath"])).exitCode === 0) {
@@ -360,11 +419,13 @@ export async function installGitHooks(dir: string, options: RunOptions): Promise
 
   const hooksDir = resolve(root, (await git(root, ["rev-parse", "--git-path", "hooks"])).stdout.trim());
   mkdirSync(hooksDir, { recursive: true });
+  const foreign = new Set<string>();
   for (const hook of HOOKS) {
     const path = join(hooksDir, hook);
     const current = existsSync(path) ? readFileSync(path, "utf8") : null;
     if (current !== null && !current.includes(MARKER)) {
       if (hasRepos) warn(`${path} is not dot's, leaving it alone; repos inside your dotfiles may not sync`);
+      foreign.add(hook);
       continue;
     }
     const script = hookScript(hook);
@@ -372,8 +433,10 @@ export async function installGitHooks(dir: string, options: RunOptions): Promise
   }
   // dot handles these, so silence git's lecture about them.
   await git(root, ["config", "advice.addEmbeddedRepo", "false"]);
-  // The hooks fetch them. If git does it too, one unreachable repo aborts the whole pull.
-  if ((await git(root, ["config", "--get", "fetch.recurseSubmodules"])).exitCode !== 0) {
+  // Our hooks fetch them. If git does it too, one unreachable repo aborts the whole pull.
+  // The user's own hooks may rely on git's fetch, so leave it alone with those.
+  const pullHooksAreOurs = !foreign.has("post-merge") && !foreign.has("post-rewrite");
+  if (pullHooksAreOurs && (await git(root, ["config", "--get", "fetch.recurseSubmodules"])).exitCode !== 0) {
     await git(root, ["config", "fetch.recurseSubmodules", "false"]);
   }
 }

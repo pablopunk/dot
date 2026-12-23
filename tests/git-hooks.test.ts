@@ -293,6 +293,30 @@ describe("git hooks", () => {
     expect(stderr).toContain("couldn't sync themes/one");
     expect(stderr).toContain(join(root, "missing"));
     expect(git(theme, "rev-parse", "HEAD")).toBe(head);
+
+    // Still broken: keeps it for later. Fixed: the next dot run catches up.
+    expect(dot(b, "-l", "themes").stderr).toContain("couldn't sync themes/one");
+    git(theme, "remote", "set-url", "origin", join(root, "plugin"));
+    dot(b, "-l", "themes");
+    expect(readFileSync(join(theme, "v"), "utf8")).toBe("3");
+    expect(git(b, "status", "--porcelain")).toBe("");
+    // Nothing left to retry, so later local changes are left alone.
+    git(theme, "checkout", "-q", "HEAD~1");
+    dot(b, "-l", "themes");
+    expect(readFileSync(join(theme, "v"), "utf8")).toBe("2");
+  });
+
+  test("a retry never moves a repo off work done since the failure", () => {
+    sync("one");
+    const theme = join(b, "themes/one");
+    git(theme, "remote", "set-url", "origin", join(root, "missing"));
+    bump((dir) => writeFileSync(join(dir, "v"), "3"));
+    git(b, "pull", "-q");
+    git(theme, "remote", "set-url", "origin", join(root, "plugin"));
+    git(theme, "commit", "-q", "--allow-empty", "-m", "local");
+    const head = git(theme, "rev-parse", "HEAD");
+    expect(dot(b, "-l", "themes").stderr).toContain("haven't pushed");
+    expect(git(theme, "rev-parse", "HEAD")).toBe(head);
   });
 
   test("worktrees of a removed repo keep working", () => {
@@ -444,6 +468,13 @@ describe("git hooks", () => {
     expect(result.exitCode).toBe(0);
     expect(result.stderr).toContain("leaving it alone");
     expect(readFileSync(hook, "utf8")).toContain("echo mine");
+
+    // Only turns off git's own fetch when dot's hooks replace it.
+    expect(git(a, "config", "--get", "fetch.recurseSubmodules")).toBe("false");
+    git(a, "config", "--unset", "fetch.recurseSubmodules");
+    writeFileSync(join(a, ".git/hooks/post-merge"), "#!/bin/sh\n");
+    dot(a, "-l", "themes");
+    expect(run(a, ["git", "config", "--get", "fetch.recurseSubmodules"]).stdout).toBe("");
 
     git(a, "config", "core.hooksPath", "custom");
     expect(dot(a, "-l", "themes").stderr).toContain("core.hooksPath is set");
