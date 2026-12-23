@@ -110,6 +110,21 @@ check = "test -d /Applications/Zed.app"   # shell command, exit 0 = installed
 
 Dot also auto-detects when all symlinks are already in place — no `check` needed for link-only components.
 
+### Git submodules
+
+Links can point at a submodule, a file inside one, or a directory that contains some. Dot clones the missing ones before linking:
+
+```bash
+git submodule add https://github.com/you/nvim config/nvim
+```
+
+```toml
+[neovim]
+link."config/nvim" = "~/.config/nvim"
+```
+
+Only submodules needed by the selected components are cloned. Ones already checked out are never updated, so your local work is safe.
+
 ### macOS defaults
 
 ```toml

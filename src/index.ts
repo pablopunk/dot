@@ -3,7 +3,7 @@ import { parseConfig, resolveComponents } from "./config";
 import { resolveComponentNames } from "./fuzzy";
 import { runInteractive } from "./interactive";
 import { installComponent, uninstallComponent } from "./installer";
-import { createLinks } from "./linker";
+import { linkComponent } from "./submodules";
 import { runPostInstall, runPostLink } from "./hooks";
 import { exportDefaults, importDefaults } from "./defaults";
 import { selfUpgrade } from "./upgrade";
@@ -152,7 +152,7 @@ export async function main(): Promise<void> {
 
       if (!action || action === "install" || action === "link") {
         if (comp.hasLinks) {
-          createLinks(comp.name, comp.link, process.cwd(), options);
+          await linkComponent(comp.name, comp.link, process.cwd(), options);
         }
       }
 
@@ -251,7 +251,7 @@ export async function main(): Promise<void> {
           }
         }
         if (comp.hasLinks) {
-          const results = createLinks(name, comp.link, process.cwd(), options);
+          const results = await linkComponent(name, comp.link, process.cwd(), options);
           if (results.some((result) => result.failed && !result.dryRun)) {
             failures.push(name);
             continue;
@@ -306,7 +306,7 @@ export async function main(): Promise<void> {
         printComponentStart(name);
         const comp = resolved.find((c: { name: string }) => c.name === name)!;
         if (comp.hasLinks) {
-          const results = createLinks(name, comp.link, process.cwd(), options);
+          const results = await linkComponent(name, comp.link, process.cwd(), options);
           for (const r of results) {
             if (r.failed && !r.dryRun) failures.push(name);
           }
