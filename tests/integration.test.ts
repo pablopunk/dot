@@ -156,6 +156,50 @@ postlink = "true"
     expect(plainOutput).toContain("✓ Done.");
   });
 
+  test("bare names run every step for each fuzzy-matched component", async () => {
+    const marker = (n: string) => join(repoDir, n);
+    writeFileSync(join(repoDir, "dot.toml"), `
+[omarchy]
+install.any = "touch ${marker("omarchy-install")}"
+link."omarchy.conf" = "~/.config/omarchy/omarchy.conf"
+postinstall = "touch ${marker("omarchy-postinstall")}"
+postlink = "touch ${marker("omarchy-postlink")}"
+
+[neovim]
+install.any = "touch ${marker("neovim-install")}"
+link."init.lua" = "~/.config/nvim/init.lua"
+postinstall = "touch ${marker("neovim-postinstall")}"
+postlink = "touch ${marker("neovim-postlink")}"
+
+[zsh]
+install.any = "touch ${marker("zsh-install")}"
+`);
+    writeFileSync(join(repoDir, "omarchy.conf"), "# omarchy");
+    writeFileSync(join(repoDir, "init.lua"), "-- neovim");
+
+    const child = Bun.spawn([process.execPath, join(import.meta.dir, "../src/index.ts"), "omarc", "neovi"], {
+      cwd: repoDir,
+      env: { ...process.env, HOME: homeDir },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [output, exitCode] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    const plainOutput = output.replace(/\x1B\[[0-?]*[ -/]*[@-~]/g, "");
+
+    expect(exitCode).toBe(0);
+    expect(plainOutput).toContain("✓ Done.");
+    for (const name of ["omarchy", "neovim"]) {
+      for (const step of ["install", "postinstall", "postlink"]) {
+        expect(existsSync(marker(`${name}-${step}`))).toBe(true);
+      }
+    }
+    expect(existsSync(join(homeDir, ".config/omarchy/omarchy.conf"))).toBe(true);
+    expect(existsSync(join(homeDir, ".config/nvim/init.lua"))).toBe(true);
+    expect(existsSync(marker("zsh-install"))).toBe(false);
+    expect(plainOutput).not.toContain("component not found");
+  });
+
   test("named install warns and continues when no install command is available", async () => {
     writeFileSync(join(repoDir, "dot.toml"), `
 [neovim]

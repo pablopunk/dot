@@ -20,7 +20,7 @@ function printHelp(): void {
 
   Usage:
     dot                          Interactive checklist (default)
-    dot [flags...]
+    dot [flags...] [name...]     Bare names run full setup, like -i
 
   Actions (combinable, repeatable):
     -i, --install <name>         Run a component's full setup (fuzzy match)
@@ -42,6 +42,7 @@ function printHelp(): void {
     --version                    Show version
 
   Examples:
+    dot omarchy neovim           Full setup for omarchy + neovim (fuzzy)
     dot -i zsh -i nvim -v        Install zsh + nvim, verbose
     dot -u zsh                   Uninstall zsh
     dot -l git                   Link git files
@@ -76,7 +77,8 @@ function warnNoInstallCommand(name: string): void {
 }
 
 export async function main(): Promise<void> {
-  const args = parseArgs(process.argv);
+  // process.argv is [runtime, script, ...args]; parseArgs expects [program, ...args].
+  const args = parseArgs(process.argv.slice(1));
 
   if (args.mode === "meta") {
     if (args.meta === "help") { printHelp(); return; }

@@ -145,6 +145,7 @@ dot --postlink ssh       # run postlink hook only
 
 ```bash
 dot                          # interactive checklist (default)
+dot omarchy neovim            # full setup for each (same as -i omarchy -i neovim)
 dot --install                 # interactive install mode
 dot --uninstall               # interactive uninstall mode
 dot --link                    # interactive link mode
@@ -164,6 +165,8 @@ dot --version                # version
 ```
 
 All action flags are composable. Execution order is: uninstall → install → defaults → link → postinstall → postlink.
+
+Bare names are shorthand for `-i`: `dot omarc neovi` runs install → defaults → link → postinstall → postlink for every match.
 
 Fuzzy matching: `dot -i nvim` matches `neovim` too.
 
