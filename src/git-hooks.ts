@@ -98,8 +98,9 @@ async function operationInProgress(root: string): Promise<boolean> {
     .some((name) => existsSync(join(stdout.trim(), name)));
 }
 
+/** Whether `sha` is part of something fetched from the remote: a branch or a release tag. */
 async function isPublished(dir: string, sha: string): Promise<boolean> {
-  const { stdout } = await git(dir, ["for-each-ref", "--contains", sha, "--count=1", "refs/remotes"], ISOLATED);
+  const { stdout } = await git(dir, ["for-each-ref", "--contains", sha, "--count=1", "refs/remotes", "refs/tags"], ISOLATED);
   return stdout.trim() !== "";
 }
 
@@ -227,6 +228,9 @@ interface PendingUpdate {
 interface SyncContext {
   root: string;
   trash: string;
+  /** Failed in earlier syncs. */
+  pending: PendingUpdate[];
+  /** Failed in this one. */
   failed: PendingUpdate[];
 }
 
@@ -244,6 +248,9 @@ async function attempt(label: string, sync: () => Promise<void>): Promise<boolea
 /** Updates one repo, remembering it for later if it fails. */
 async function tryUpdate(ctx: SyncContext, parent: string, path: string, from: string | undefined, to: string): Promise<void> {
   const label = join(relative(ctx.root, parent), path);
+  // If the update to `from` never happened, the repo is still on the commit before it.
+  const missed = ctx.pending.find((p) => p.parent === relative(ctx.root, parent) && p.path === path && p.to === from);
+  if (missed) from = missed.from;
   if (await attempt(label, () => updateRepo(ctx, parent, path, from, to, label))) return;
   ctx.failed.push({ parent: relative(ctx.root, parent), path, from, to });
   log(`dot will try ${label} again on your next pull, link or install`);
@@ -260,7 +267,7 @@ async function withRetries(root: string, work: (ctx: SyncContext) => Promise<voi
     } catch {} // a truncated file: nothing to retry
   }
 
-  const ctx: SyncContext = { root, trash: join(gitDir, "removed-submodules"), failed: [] };
+  const ctx: SyncContext = { root, trash: join(gitDir, "removed-submodules"), pending, failed: [] };
   await work(ctx);
   for (const { parent, path, from, to } of pending) {
     if (ctx.failed.some((f) => f.parent === parent && f.path === path)) continue;

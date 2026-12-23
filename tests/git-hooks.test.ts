@@ -306,6 +306,26 @@ describe("git hooks", () => {
     expect(readFileSync(join(theme, "v"), "utf8")).toBe("2");
   });
 
+  test("catches up when a newer update replaces a failed one", () => {
+    sync("one");
+    const theme = join(b, "themes/one");
+    // Upstream rewrote its history, so the commit we're on is in no remote branch.
+    const plugin = join(root, "plugin");
+    git(theme, "remote", "set-url", "origin", join(root, "missing"));
+    git(plugin, "commit", "-q", "--amend", "-m", "rewritten");
+    git(join(a, "themes/one"), "fetch", "-q");
+    git(join(a, "themes/one"), "reset", "-q", "--hard", "origin/HEAD");
+    publish(a);
+    git(b, "pull", "-q");
+
+    git(theme, "remote", "set-url", "origin", plugin);
+    git(theme, "fetch", "-q");
+    bump((dir) => writeFileSync(join(dir, "v"), "3"));
+    git(b, "pull", "-q");
+    expect(readFileSync(join(theme, "v"), "utf8")).toBe("3");
+    expect(existsSync(join(b, ".git/dot-pending-repos.json"))).toBe(false);
+  });
+
   test("a retry never moves a repo off work done since the failure", () => {
     sync("one");
     const theme = join(b, "themes/one");
