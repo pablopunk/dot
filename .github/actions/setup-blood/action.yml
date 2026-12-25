@@ -22,3 +22,6 @@ runs:
         Add-Content $env:GITHUB_PATH (Join-Path $env:LOCALAPPDATA "Programs\Blood\bin")
     - shell: bash
       run: blood --version
+    # Downloads the packages package.lock pins, and checks them against it.
+    - shell: bash
+      run: blood pkg fetch
