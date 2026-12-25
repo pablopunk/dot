@@ -1,0 +1,227 @@
+namespace dot
+
+pub struct GitResult {
+    pub code: i64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+/// The variables that tie git to one repo. Settings passed as `git -c` are kept.
+fn repo_env_vars() -> Vec<str> needs { Io } {
+    let args: Vec<str> = ["rev-parse", "--local-env-vars"]
+    let out = try { run("git", args, "", .None, .Null, .Capture, .Capture)?.stdout } catch {
+        _ => ""
+    }
+    let names: Vec<str> = []
+    for name in out.split("\n") {
+        if !name.is_empty() && name != "GIT_CONFIG_PARAMETERS" && name != "GIT_CONFIG_COUNT" {
+            names.push(name.clone())
+        }
+    }
+    names
+}
+
+/// This process's environment without the variables that point git at a repo.
+fn isolated_env() -> Vec<str> needs { Io } {
+    let drop = repo_env_vars()
+    drop.push("GIT_PREFIX")
+    let env: Vec<str> = []
+    for kv in std.sys.Env.vars() {
+        if !drop.contains(kv.0) {
+            env.push("${kv.0}=${kv.1}")
+        }
+    }
+    env
+}
+
+/// Runs git in `cwd`. Git points hooks at the outer repo through GIT_* variables:
+/// pass `isolated` when `cwd` is another repo, or git would act on the outer one.
+///
+/// git and ssh prompt for credentials on the controlling terminal, never on stdin,
+/// so stdin is left untouched for whoever is piping into dot.
+pub fn git(cwd: str, args: [str], isolated: bool) -> GitResult needs { Io } fails { Fatal } {
+    let env: Option<Vec<str>> = if isolated { .Some(isolated_env()) } else { .None }
+    let r = run("git", args, cwd, move env, .Null, .Capture, .Capture)?
+    GitResult { code: r.code, stdout: r.stdout, stderr: r.stderr }
+}
+
+pub struct Gitlink {
+    pub path: str,
+    pub sha: str,
+}
+
+/// Submodule path → the commit recorded for it in the index, in index order.
+pub fn submodule_commits(dir: str, isolated: bool) -> Vec<Gitlink> needs { Io } fails { Fatal } {
+    let args: Vec<str> = ["ls-files", "--stage", "-z"]
+    let r = git(dir, args, isolated)?
+    let out: Vec<Gitlink> = []
+    if r.code != 0 {
+        return out
+    }
+    for entry in r.stdout.split("\0") {
+        if !entry.starts_with("160000 ") {
+            continue
+        }
+        let tab = entry.find("\t") ?? entry.len()
+        let path = if tab < entry.len() { entry[(tab + 1)..entry.len()].clone() } else { "" }
+        let fields = entry.split(" ")
+        let sha = fields.get_cloned(1) ?? ""
+        // A later duplicate replaces the earlier one, as in a JavaScript Map.
+        let replaced = false
+        for g in mut out {
+            if g.path == path {
+                g.sha = sha.clone()
+                replaced = true
+            }
+        }
+        if !replaced {
+            out.push(Gitlink { path, sha })
+        }
+    }
+    out
+}
+
+/// Submodule paths recorded in the index, relative to `dir`. Empty if `dir` is not in a git repo.
+pub fn list_submodules(dir: str, isolated: bool) -> Vec<str> needs { Io } fails { Fatal } {
+    let paths: Vec<str> = []
+    for g in submodule_commits(dir, isolated)? {
+        paths.push(g.path.clone())
+    }
+    paths
+}
+
+/// The commit recorded for `path`, if it is a submodule.
+pub fn gitlink_of(links: [Gitlink], path: str) -> Option<str> {
+    for g in links {
+        if g.path == path {
+            return .Some(g.sha.clone())
+        }
+    }
+    .None
+}
+
+// --- Cloning the submodules links need --------------------------------------------------
+
+fn normalize_source(src: str) -> str {
+    let n = path_normalize(src)
+    let end = n.len()
+    while end > 0 && n.byte(end - 1) == '/' {
+        end -= 1
+    }
+    if end == 0 { "." } else { n[0..end].clone() }
+}
+
+fn contains_path(parent: str, child: str) -> bool {
+    if parent == "." || child == parent {
+        return true
+    }
+    let p = parent.clone()
+    p.push("/")
+    child.starts_with(p)
+}
+
+/// True when there is nothing but (maybe) git metadata, e.g. never cloned or a checkout that failed.
+fn is_unpopulated(path: str) -> bool needs { std.sys.Fs } {
+    if !exists(path) {
+        return true
+    }
+    if !is_dir(path) {
+        return false
+    }
+    let entries = std.sys.Fs.list(path) ?? []
+    for e in entries {
+        if e.name != ".git" {
+            return false
+        }
+    }
+    true
+}
+
+/// Clones the submodules that `sources` live in or contain. Submodules that already have
+/// files are never updated, so local commits and branches are safe.
+/// Returns an error message, or "" on success.
+fn clone_submodules(component: str, sources: [str], dir: str, options: RunOptions, prefix: str) -> str needs { Io } fails { Fatal } {
+    for path in list_submodules(dir, false)? {
+        let needed: Vec<str> = []
+        for src in sources {
+            if contains_path(path, src) || contains_path(src, path) {
+                needed.push(src.clone())
+            }
+        }
+        if needed.is_empty() {
+            continue
+        }
+        let abs_path = path_join(dir, path)
+        let label = "$prefix$path"
+
+        if !is_unpopulated(abs_path) {
+            // Without its own .git, git would resolve to the parent repo.
+            if !exists(path_join(abs_path, ".git")) {
+                continue
+            }
+            let nested: Vec<str> = []
+            for src in needed {
+                if contains_path(src, path) {
+                    nested.push(".")
+                } else {
+                    nested.push(src[(path.len() + 1)..src.len()].clone())
+                }
+            }
+            let error = clone_submodules(component, nested, abs_path, options, "$label/")?
+            if !error.is_empty() {
+                return error
+            }
+            continue
+        }
+
+        if options.dry_run {
+            if options.report {
+                out("  ${color("[dry-run]", "yellow")} would clone submodule $label\n")
+            }
+            continue
+        }
+
+        if options.verbose {
+            out("  ${color("[submodule]", "blue")} $component: cloning $label\n")
+        }
+        let args: Vec<str> = ["submodule", "update", "--init", "--recursive", "--", path.clone()]
+        let r = git(dir, args, false)?
+        if r.code != 0 {
+            return "failed to clone submodule $label: ${js_trim(r.stderr)}"
+        }
+        if options.report {
+            out("    ${color("✓", "green")} cloned $label\n")
+        }
+    }
+    ""
+}
+
+/// Clones any submodules the links depend on, then creates the links.
+pub fn link_component(component: str, links: [LinkEntry], repo_dir: str, options: RunOptions) -> Vec<StepResult> needs { Io } fails { Fatal } {
+    if which("git").is_some() {
+        let sources: Vec<str> = []
+        for l in links {
+            sources.push(normalize_source(l.src))
+        }
+        let reason = clone_submodules(component, sources, repo_dir, options, "")?
+        if !reason.is_empty() {
+            err("  ${color("[error]", "red")} $component: $reason\n")
+            let r: Vec<StepResult> = [failed_step()]
+            return r
+        }
+    }
+    create_links(component, links, repo_dir, options)?
+}
+
+test "sources normalize without trailing slashes" {
+    assert normalize_source("config/nvim/") == "config/nvim"
+    assert normalize_source("./") == "."
+    assert normalize_source("a/../b") == "b"
+}
+
+test "contains_path matches folders, not prefixes" {
+    assert contains_path(".", "x")
+    assert contains_path("a/b", "a/b/c")
+    assert !contains_path("a/b", "a/bc")
+    assert contains_path("a", "a")
+}

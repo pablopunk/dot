@@ -1,0 +1,16 @@
+Package {
+    name: "dot"
+    version: "0.0.0"
+    entry: "dot.main"
+    ffi: .Some { value: Ffi { symbols: [] } }
+    deps: [
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    toolchain: "0.0.23"
+}

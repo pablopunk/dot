@@ -1,0 +1,58 @@
+namespace dot
+
+// The TypeScript build's fuzzy suite, case for case.
+
+fn joined(v: [str]) -> str {
+    std.text.join(v.to_vec(), ",")
+}
+
+fn has(v: [str], s: str) -> bool {
+    v.find_index { x => x == s }.is_some()
+}
+
+test "fuzzyMatch" {
+    let candidates: Vec<str> = ["zsh", "z-shell", "git", "github-cli", "neovim", "tmux", "nvim"]
+    let zsh = fuzzy_match("zsh", candidates)
+    assert zsh[0] == "zsh" && has(zsh, "z-shell")
+    let git = fuzzy_match("git", candidates)
+    assert has(git, "git") && has(git, "github-cli")
+    let upper = fuzzy_match("ZSH", candidates)
+    assert has(upper, "zsh") && has(upper, "z-shell")
+    assert fuzzy_match("xyzpdq", candidates).is_empty()
+    let vims: Vec<str> = ["neovim", "nvim", "nvim-lazy", "vim"]
+    let nvim = fuzzy_match("nvim", vims)
+    assert nvim[0] == "nvim" && has(nvim, "neovim") && has(nvim, "nvim-lazy")
+    let abc: Vec<str> = ["a", "b", "c"]
+    assert joined(fuzzy_match("", abc)) == "a,b,c"
+    let none: Vec<str> = []
+    assert fuzzy_match("zsh", none).is_empty()
+}
+
+test "resolveComponentNames" {
+    let available: Vec<str> = ["zsh", "z-shell", "git", "github-cli", "neovim", "tmux"]
+    let q1: Vec<str> = ["zsh"]
+    let r1 = resolve_component_names(q1, available)
+    assert has(r1.found, "zsh") && r1.missing.is_empty()
+    let q2: Vec<str> = ["git"]
+    let r2 = resolve_component_names(q2, available)
+    assert has(r2.found, "git") && has(r2.found, "github-cli") && r2.missing.is_empty()
+    let q3: Vec<str> = ["zsh", "tmux"]
+    let r3 = resolve_component_names(q3, available)
+    assert has(r3.found, "zsh") && has(r3.found, "tmux") && r3.missing.is_empty()
+    let q4: Vec<str> = ["nonexistent"]
+    let r4 = resolve_component_names(q4, available)
+    assert r4.found.is_empty() && joined(r4.missing) == "nonexistent"
+    let q5: Vec<str> = ["zsh", "nonexistent"]
+    let r5 = resolve_component_names(q5, available)
+    assert has(r5.found, "zsh") && joined(r5.missing) == "nonexistent"
+    let q6: Vec<str> = ["zsh", "zsh"]
+    let r6 = resolve_component_names(q6, available)
+    let count: u64 = 0
+    for f in r6.found {
+        if f == "zsh" { count += 1 }
+    }
+    assert count == 1
+    let q7: Vec<str> = []
+    let r7 = resolve_component_names(q7, available)
+    assert r7.found.is_empty() && r7.missing.is_empty()
+}

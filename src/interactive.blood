@@ -1,0 +1,773 @@
+namespace dot
+
+// The interactive checklist. The TypeScript version used the `prompts` package's
+// `autocompleteMultiselect`; this draws the same screen, with the same keys, from scratch.
+
+pub struct CheckboxItem {
+    pub name: str,
+    pub unavailable: bool,
+    pub manager: Option<str>,
+    pub install_command: Option<str>,
+    pub has_defaults: bool,
+    pub has_links: bool,
+    pub is_done: bool,
+}
+
+// --- ordering names like String.prototype.localeCompare ------------------------------------
+
+/// Where an ASCII character sorts in the default collation: punctuation, then symbols,
+/// then digits, then letters with case ignored. Measured from Bun's `localeCompare`.
+fn primary_weight(c: u32) -> u32 {
+    let order = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$0123456789"
+    if c >= 97u32 && c <= 122u32 {
+        return 1000 + (c - 97u32)
+    }
+    if c >= 65u32 && c <= 90u32 {
+        return 1000 + (c - 65u32)
+    }
+    if c < 128 {
+        for i in 0..order.len() {
+            if order.byte(i).to_u32() == c {
+                return i.to_u32() + 1
+            }
+        }
+        // Control characters are ignorable.
+        return 0
+    }
+    // Anything else after ASCII, by code point.
+    2000 + c
+}
+
+/// `a.localeCompare(b)` for the names dot shows: primary order first, then lowercase
+/// before uppercase at the first difference.
+pub fn locale_compare(a: str, b: str) -> i64 {
+    let ap: Vec<u32> = []
+    let bp: Vec<u32> = []
+    let ac: Vec<u32> = []
+    let bc: Vec<u32> = []
+    for ch in a.chars() {
+        let c: u32 = ch
+        let w = primary_weight(c)
+        if w != 0 {
+            ap.push(w)
+            ac.push(c)
+        }
+    }
+    for ch in b.chars() {
+        let c: u32 = ch
+        let w = primary_weight(c)
+        if w != 0 {
+            bp.push(w)
+            bc.push(c)
+        }
+    }
+    let n = std.num.min(ap.len(), bp.len())
+    for i in 0..n {
+        if ap[i] != bp[i] {
+            return if ap[i] < bp[i] { -1 } else { 1 }
+        }
+    }
+    if ap.len() != bp.len() {
+        return if ap.len() < bp.len() { -1 } else { 1 }
+    }
+    for i in 0..n {
+        let a_upper = ac[i] >= 65u32 && ac[i] <= 90u32
+        let b_upper = bc[i] >= 65u32 && bc[i] <= 90u32
+        if a_upper != b_upper {
+            return if a_upper { 1 } else { -1 }
+        }
+    }
+    0
+}
+
+/// The checklist rows, not-done first, then by name.
+pub fn build_checklist(components: [Resolved]) -> Vec<CheckboxItem> {
+    let items: Vec<CheckboxItem> = []
+    for r in components {
+        let has_check = !r.c.check.is_empty()
+        items.push(CheckboxItem {
+            name: r.c.name.clone(),
+            unavailable: r.available_manager.is_none() && !r.has_defaults && !r.has_links,
+            manager: r.available_manager.clone(),
+            install_command: r.install_command.clone(),
+            has_defaults: r.has_defaults,
+            has_links: r.has_links,
+            is_done: (has_check || r.has_links) && (!has_check || r.is_installed) && (!r.has_links || r.all_links_done),
+        })
+    }
+    let i: u64 = 1
+    while i < items.len() {
+        let j = i
+        while j > 0 && item_cmp(items[j - 1], items[j]) > 0 {
+            items.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+    items
+}
+
+fn item_cmp(a: CheckboxItem, b: CheckboxItem) -> i64 {
+    if a.is_done != b.is_done {
+        return if a.is_done { 1 } else { -1 }
+    }
+    locale_compare(a.name, b.name)
+}
+
+// --- kleur ---------------------------------------------------------------------------------
+
+/// Whether kleur would color: not with NODE_DISABLE_COLORS, TERM=dumb or FORCE_COLOR=0.
+fn colors_enabled() -> bool needs { std.sys.Env } {
+    std.sys.Env.var("NODE_DISABLE_COLORS").is_none()
+        && (std.sys.Env.var("TERM") ?? "") != "dumb"
+        && (std.sys.Env.var("FORCE_COLOR") ?? "") != "0"
+}
+
+/// kleur's styles applied to `s`, each an `(open, close)` code pair.
+fn style(on: bool, codes: [(u32, u32)], s: str) -> str {
+    if !on {
+        return s.clone()
+    }
+    let beg = ""
+    let end = ""
+    let body = s.clone()
+    for c in codes {
+        let open = "\x1b[${c.0}m"
+        let close = "\x1b[${c.1}m"
+        beg.push(open)
+        end.push(close)
+        if body.contains(close) {
+            let both = close.clone()
+            both.push(open)
+            body = body.replace(close, both)
+        }
+    }
+    let r = beg
+    r.push(body)
+    r.push(end)
+    r
+}
+
+fn k1(on: bool, open: u32, close: u32, s: str) -> str {
+    let codes: Vec<(u32, u32)> = [(open, close)]
+    style(on, codes, s)
+}
+
+fn k2(on: bool, a: (u32, u32), b: (u32, u32), s: str) -> str {
+    let codes: Vec<(u32, u32)> = [a, b]
+    style(on, codes, s)
+}
+
+// --- the prompt ----------------------------------------------------------------------------
+
+struct Choice {
+    title: str,
+    value: str,
+    selected: bool,
+    disabled: bool,
+}
+
+struct Prompt {
+    choices: Vec<Choice>,
+    /// Indices into `choices` that match the filter.
+    filtered: Vec<u64>,
+    cursor: i64,
+    input: str,
+    done: bool,
+    aborted: bool,
+    closed: bool,
+    first_render: bool,
+    clear: str,
+    per_page: i64,
+    colors: bool,
+}
+
+priv const MESSAGE: str = "Select components to set up"
+priv const HINT: str = "✓=done  ⚠=no install method  (type to filter, space to select, enter to confirm)"
+priv const WARN: str = "- This option is disabled -"
+
+/// Removes ANSI escape sequences, as prompts' `strip` does, to measure lines.
+fn strip_ansi(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    let n = s.len()
+    let start: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 0x1b {
+            out.push(s[start..i])
+            let j = i + 1
+            while j < n && (s.byte(j) == '[' || s.byte(j) == ']' || s.byte(j) == '(' || s.byte(j) == ')' || s.byte(j) == '#' || s.byte(j) == ';' || s.byte(j) == '?') {
+                j += 1
+            }
+            while j < n && ((s.byte(j) >= '0' && s.byte(j) <= '9') || s.byte(j) == ';') {
+                j += 1
+            }
+            if j < n {
+                j += 1
+            }
+            i = j
+            start = j
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[start..n])
+    out
+}
+
+/// prompts' `clear`: erases the lines the last render took up.
+fn clear_for(prompt: str, per_line: u64) -> str {
+    if per_line == 0 {
+        return "\x1b[2K\x1b[1G"
+    }
+    let rows: u64 = 0
+    for line0 in prompt.split("\n") {
+        let line = if line0.ends_with("\r") { line0[0..(line0.len() - 1)].clone() } else { line0.clone() }
+        let width = std.text.char_count(strip_ansi(line))
+        let w = if width > 0 { width - 1 } else { 0 }
+        rows += 1 + w / per_line
+    }
+    let out = ""
+    for i in 0..rows {
+        out.push("\x1b[2K")
+        if i < rows - 1 {
+            out.push("\x1b[1A")
+        }
+    }
+    if rows > 0 {
+        out.push("\x1b[G")
+    }
+    out
+}
+
+fn Prompt.current(p: Prompt) -> Option<u64> {
+    if p.cursor < 0 || p.cursor.to_u64() >= p.filtered.len() {
+        return .None
+    }
+    .Some(p.filtered[p.cursor.to_u64()])
+}
+
+fn Prompt.render(mut p: Prompt, columns: u64) -> str {
+    if p.closed {
+        return ""
+    }
+    let out = ""
+    if p.first_render {
+        // AutocompleteMultiselect.render and then MultiselectPrompt.render each hide the cursor.
+        out.push("\x1b[?25l\x1b[?25l")
+        p.first_render = false
+    }
+    let c = p.colors
+    let symbol = if p.aborted {
+        k1(c, 31, 39, "×")
+    } else if p.done {
+        k1(c, 32, 39, "✓")
+    } else {
+        k1(c, 36, 39, "?")
+    }
+    let body = ""
+    if p.done {
+        let titles: Vec<str> = []
+        for ch in p.choices {
+            if ch.selected {
+                titles.push(ch.title.clone())
+            }
+        }
+        body = std.text.join(titles, ", ")
+    } else {
+        let current_input = if p.input.is_empty() { k1(c, 90, 39, "Enter something to filter") } else { p.input.clone() }
+        let parts: Vec<str> = [k1(c, 90, 39, HINT), "", "\nFiltered results for: $current_input\n"]
+        if p.current() is .Some(idx) {
+            if p.choices[idx].disabled {
+                parts.push(k1(c, 33, 39, WARN))
+            }
+        }
+        body = std.text.join(parts, " ")
+    }
+    let head = "$symbol ${k1(c, 1, 22, MESSAGE)} ${k1(c, 90, 39, "›")} $body"
+    // prompts draws twice: MultiselectPrompt.render (which the autocomplete prompt calls as
+    // `super.render()`) lists every choice, then the autocomplete prompt lists the filtered ones.
+    let all: Vec<u64> = []
+    for i in 0..p.choices.len() {
+        all.push(i)
+    }
+    for pass in 0..2u64 {
+        let prompt = head.clone()
+        if !p.done {
+            prompt.push(if pass == 0 { p.paginate(all) } else { p.paginate(p.filtered) })
+        }
+        out.push(p.clear)
+        out.push(prompt)
+        p.clear = clear_for(prompt, columns)
+    }
+    out
+}
+
+fn Prompt.paginate(p: Prompt, options: [u64]) -> str {
+    let total = options.len().to_i64()
+    if total == 0 {
+        return k1(p.colors, 31, 39, "No matches for this query.")
+    }
+    // prompts' entriesToDisplay.
+    let max_visible = if p.per_page == 0 { total } else { p.per_page }
+    let start = std.num.min(total - max_visible, p.cursor - floor_div(max_visible, 2))
+    if start < 0 {
+        start = 0
+    }
+    let end = std.num.min(start + max_visible, total)
+    let lines: Vec<str> = []
+    let i = start
+    while i < end {
+        let ch = p.choices[options[i.to_u64()]]
+        let title = if ch.disabled {
+            if p.cursor == i { k2(p.colors, (90, 39), (4, 24), ch.title) } else { k2(p.colors, (9, 29), (90, 39), ch.title) }
+        } else {
+            if p.cursor == i { k2(p.colors, (36, 39), (4, 24), ch.title) } else { ch.title.clone() }
+        }
+        let mark = if ch.selected { k1(p.colors, 32, 39, "◉") } else { "◯" }
+        lines.push("$mark  $title")
+        i += 1
+    }
+    let r = "\n"
+    r.push(std.text.join(lines, "\n"))
+    r
+}
+
+/// `Math.floor(a / b)` for the small numbers paging uses.
+fn floor_div(a: i64, b: i64) -> i64 {
+    if b == 0 {
+        return 0
+    }
+    let q = a / b
+    if (a % b != 0) && ((a < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+fn Prompt.update_filter(mut p: Prompt) {
+    let highlight = p.current()
+    let q = js_lower(p.input)
+    let next: Vec<u64> = []
+    for i in 0..p.choices.len() {
+        let ch = p.choices[i]
+        if p.input.is_empty() || js_lower(ch.title).contains(q) || js_lower(ch.value).contains(q) {
+            next.push(i)
+        }
+    }
+    p.filtered = next
+    p.cursor = 0
+    if highlight is .Some(h) {
+        for k in 0..p.filtered.len() {
+            if p.filtered[k] == h {
+                p.cursor = k.to_i64()
+            }
+        }
+    }
+}
+
+enum Key {
+    Char { s: str },
+    Space,
+    Return,
+    Backspace,
+    Up,
+    Down,
+    Left,
+    Right,
+    Tab,
+    First,
+    Last,
+    Reset,
+    Abort,
+    Exit,
+    Bell,
+}
+
+/// Splits what the terminal sent into keys, as Node's readline names them.
+fn decode_keys(data: [u8]) -> Vec<Key> {
+    let keys: Vec<Key> = []
+    let i: u64 = 0
+    let n = data.len()
+    while i < n {
+        let b = data[i]
+        if b == 0x1b {
+            if i + 1 >= n {
+                keys.push(.Exit)
+                i += 1
+                continue
+            }
+            let nb = data[i + 1]
+            if nb == '[' || nb == 'O' {
+                let j = i + 2
+                let params = ""
+                while j < n && ((data[j] >= '0' && data[j] <= '9') || data[j] == ';') {
+                    params.push_byte(data[j])
+                    j += 1
+                }
+                if j >= n {
+                    keys.push(.Bell)
+                    i = j
+                    continue
+                }
+                let f = data[j]
+                let first_param = params.split(";").get_cloned(0) ?? ""
+                if f == 'A' {
+                    keys.push(.Up)
+                } else if f == 'B' {
+                    keys.push(.Down)
+                } else if f == 'C' {
+                    keys.push(.Right)
+                } else if f == 'D' {
+                    keys.push(.Left)
+                } else if f == 'Z' {
+                    // shift+tab
+                    keys.push(.Tab)
+                } else if f == '~' && (first_param == "3" || first_param == "5" || first_param == "6" || first_param == "1" || first_param == "4" || first_param == "7" || first_param == "8" || first_param == "2") {
+                    keys.push(.Bell)
+                } else if f == 'H' || f == 'F' {
+                    keys.push(.Bell)
+                } else {
+                    // A key readline doesn't name reaches the prompt as typed text.
+                    let raw = std.text.from_utf8_lossy(data[i..(j + 1)])
+                    keys.push(.Char { s: raw })
+                }
+                i = j + 1
+                continue
+            }
+            if nb == 0x1b {
+                keys.push(.Exit)
+                i += 2
+                continue
+            }
+            // Alt+key: prompts rings the bell.
+            keys.push(.Bell)
+            i += 2
+            continue
+        }
+        if b == '\r' {
+            keys.push(.Return)
+        } else if b == '\n' {
+            keys.push(.Return)
+        } else if b == '\t' {
+            keys.push(.Tab)
+        } else if b == 0x7f || b == 0x08 {
+            keys.push(.Backspace)
+        } else if b == ' ' {
+            keys.push(.Space)
+        } else if b == 0x01 {
+            keys.push(.First)
+        } else if b == 0x03 || b == 0x04 {
+            keys.push(.Abort)
+        } else if b == 0x05 {
+            keys.push(.Last)
+        } else if b == 0x07 {
+            keys.push(.Reset)
+        } else if b < 0x80 {
+            let s = ""
+            s.push_byte(b)
+            keys.push(.Char { s })
+        } else {
+            // One UTF-8 character.
+            let len: u64 = if b >= 0xF0 { 4 } else if b >= 0xE0 { 3 } else if b >= 0xC0 { 2 } else { 1 }
+            let end = std.num.min(i + len, n)
+            keys.push(.Char { s: std.text.from_utf8_lossy(data[i..end]) })
+            i = end
+            continue
+        }
+        i += 1
+    }
+    keys
+}
+
+/// What the prompt does with a key; returns text to write.
+fn Prompt.handle(mut p: Prompt, key: Key, columns: u64) -> str {
+    let bell = "\x07"
+    let count = p.filtered.len().to_i64()
+    match key {
+        .Char(s) => {
+            p.input.push(s)
+            p.update_filter()
+            p.render(columns)
+        }
+        .Space => {
+            let .Some(idx) = p.current() else { return bell }
+            if p.choices[idx].selected {
+                p.choices[idx].selected = false
+                p.render(columns)
+            } else if p.choices[idx].disabled {
+                bell
+            } else {
+                p.choices[idx].selected = true
+                p.render(columns)
+            }
+        }
+        .Backspace => {
+            if p.input.is_empty() {
+                return ""
+            }
+            let units = utf16(p.input)
+            let keep = units.len() - 1
+            let s = ""
+            let at: u64 = 0
+            let seen: u64 = 0
+            while at < p.input.len() {
+                let d = std.text.decode_char(p.input, at)
+                let c: u32 = d.c
+                let w: u64 = if c > 0xFFFF { 2 } else { 1 }
+                if seen + w > keep {
+                    break
+                }
+                s.push(p.input[at..(at + d.len)])
+                seen += w
+                at += d.len
+            }
+            p.input = s
+            p.update_filter()
+            p.render(columns)
+        }
+        .Up => {
+            if count == 0 {
+                return p.render(columns)
+            }
+            p.cursor = if p.cursor == 0 { count - 1 } else { p.cursor - 1 }
+            p.render(columns)
+        }
+        .Down => {
+            if count == 0 {
+                return p.render(columns)
+            }
+            p.cursor = if p.cursor == count - 1 { 0 } else { p.cursor + 1 }
+            p.render(columns)
+        }
+        .Tab => {
+            if count == 0 {
+                return p.render(columns)
+            }
+            p.cursor = (p.cursor + 1) % count
+            p.render(columns)
+        }
+        .Left => {
+            let .Some(idx) = p.current() else { return bell }
+            p.choices[idx].selected = false
+            p.render(columns)
+        }
+        .Right => {
+            let .Some(idx) = p.current() else { return bell }
+            p.choices[idx].selected = true
+            p.render(columns)
+        }
+        .First => {
+            p.cursor = 0
+            p.render(columns)
+        }
+        .Last => {
+            p.cursor = count - 1
+            p.render(columns)
+        }
+        .Reset => {
+            p.cursor = 0
+            p.render(columns)
+        }
+        .Return => {
+            p.done = true
+            p.aborted = false
+            let r = p.render(columns)
+            r.push("\n")
+            r.push(p.close())
+            r
+        }
+        .Abort | .Exit => {
+            p.done = true
+            p.aborted = true
+            let r = p.render(columns)
+            r.push("\n")
+            r.push(p.close())
+            r
+        }
+        .Bell => bell,
+    }
+}
+
+fn Prompt.close(mut p: Prompt) -> str {
+    p.closed = true
+    "\x1b[?25h"
+}
+
+fn new_prompt(items: [CheckboxItem], rows: u64, columns: u64, colors: bool) -> Prompt {
+    let choices: Vec<Choice> = []
+    for item in items {
+        let marker = if item.unavailable {
+            " ⚠"
+        } else if item.is_done {
+            " ${color("✓", "green")}"
+        } else {
+            ""
+        }
+        choices.push(Choice { title: "${item.name}$marker", value: item.name.clone(), selected: false, disabled: item.unavailable })
+    }
+    let filtered: Vec<u64> = []
+    for i in 0..choices.len() {
+        filtered.push(i)
+    }
+    // `optionsPerPage: rows ? rows - 10 : 30`, and prompts falls back to 10 for 0.
+    let per_page: i64 = if rows > 0 { rows.to_i64() - 10 } else { 30 }
+    Prompt {
+        choices,
+        filtered,
+        cursor: 0,
+        input: "",
+        done: false,
+        aborted: false,
+        closed: false,
+        first_render: true,
+        clear: clear_for("", columns),
+        per_page: if per_page == 0 { 10 } else { per_page },
+        colors,
+    }
+}
+
+/// The terminal the checklist reads keys from: stdin when it is one, else the controlling
+/// terminal, so input piped into dot is left for the commands it runs.
+pub fn open_terminal_input(stdin_is_tty: bool) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let paths: Vec<str> = if is_windows() {
+        // Like dot's TypeScript build: on Windows only a console stdin can show the checklist.
+        if stdin_is_tty { ["CONIN$$"] } else { [] }
+    } else if stdin_is_tty {
+        ["/dev/stdin", "/dev/tty"]
+    } else {
+        ["/dev/tty"]
+    }
+    for p in paths {
+        let opened: Option<std.os.Fd> = try { Option.Some(std.sys.Fs.open(p, .ReadWrite)?) } catch { _ => Option.None }
+        let .Some(fd) = move opened else { continue }
+        return .Some(move fd)
+    }
+    .None
+}
+
+fn stdout_size(input: std.os.Fd) -> std.sys.Winsize needs { std.sys.Stdio, std.sys.Tty } {
+    let none = std.sys.Winsize { rows: 0, cols: 0, x_pixels: 0, y_pixels: 0 }
+    if !std.sys.Stdio.is_tty(1) {
+        return none
+    }
+    std.sys.Tty.winsize(input) ?? none
+}
+
+/// Node's `setRawMode(true)` (libuv's `UV_TTY_MODE_RAW`): unlike `cfmakeraw` it keeps output
+/// processing, so "\n" still reaches the screen as "\r\n". Returns the mode to restore.
+fn node_raw_mode(input: std.os.Fd) -> Option<std.sys.TtyMode> needs { std.sys.Tty } {
+    let orig: std.sys.TtyMode = try { std.sys.Tty.raw_mode(input)? } catch { _ => return .None }
+    if is_windows() {
+        return .Some(orig)
+    }
+    let w = orig.words
+    if is_macos() {
+        // struct termios: four 8-byte flag words, then c_cc[20] (VTIME 17, VMIN 16).
+        w[0] = w[0] & ~(0x2u64 | 0x100u64 | 0x10u64 | 0x20u64 | 0x200u64)
+        w[1] = w[1] | 0x2u64
+        w[2] = w[2] | 0x300u64
+        w[3] = w[3] & ~(0x8u64 | 0x100u64 | 0x400u64 | 0x80u64)
+        w[6] = (w[6] & ~0xFFFFu64) | 1u64
+    } else {
+        // Kernel termios: iflag, oflag, cflag, lflag (u32 each), c_line, c_cc[19] (VTIME 5, VMIN 6).
+        let iflag = (w[0] & 0xFFFFFFFFu64) & ~(0o2u64 | 0o400u64 | 0o20u64 | 0o40u64 | 0o2000u64)
+        let oflag = (w[0] >> 32) | 0o4u64
+        w[0] = iflag | (oflag << 32)
+        let cflag = (w[1] & 0xFFFFFFFFu64) | 0o60u64
+        let lflag = (w[1] >> 32) & ~(0o10u64 | 0o2u64 | 0o100000u64 | 0o1u64)
+        w[1] = cflag | (lflag << 32)
+        // Bytes 22 (VTIME) and 23 (VMIN) of the struct are bytes 6 and 7 of word 2.
+        w[2] = (w[2] & ~(0xFFFFu64 << 48)) | (1u64 << 56)
+    }
+    std.sys.Tty.restore(input, std.sys.TtyMode { words: w }) ?? ()
+    .Some(orig)
+}
+
+/// Shows the checklist on `input` and returns the chosen rows, in checklist order.
+/// Returns nothing when the user picks nothing or cancels.
+pub fn run_interactive(components: [Resolved], input: std.os.Fd) -> Vec<CheckboxItem> needs { std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Env } {
+    let items = build_checklist(components)
+    let size = stdout_size(input)
+    let p = new_prompt(items, size.rows.to_u64(), size.cols.to_u64(), colors_enabled())
+    let raw = node_raw_mode(input)
+    out(p.render(size.cols.to_u64()))
+    let buf = std.bytes.Bytes.new()
+    while !p.closed {
+        buf.clear()
+        let n = std.sys.Fs.read_some(input, mut buf) ?? 0
+        if n == 0 {
+            // The terminal went away: like closing the prompt without answering.
+            p.done = true
+            p.aborted = true
+            out(p.close())
+            break
+        }
+        let cols = stdout_size(input).cols.to_u64()
+        for key in decode_keys(buf.view_of()) {
+            if p.closed {
+                break
+            }
+            out(p.handle(key, cols))
+        }
+    }
+    if raw is .Some(mode) {
+        std.sys.Tty.restore(input, mode) ?? ()
+    }
+    let chosen: Vec<CheckboxItem> = []
+    if p.aborted {
+        return chosen
+    }
+    for item in move items {
+        let picked = p.choices.find_index { c => c.value == item.name && c.selected }
+        if picked.is_some() {
+            chosen.push(move item)
+        }
+    }
+    chosen
+}
+
+test "names order like localeCompare" {
+    assert locale_compare("a-b", "ab") < 0
+    assert locale_compare("ab", "a-c") > 0
+    assert locale_compare("aB", "Ab") < 0
+    assert locale_compare("Zed", "zsh") < 0
+    assert locale_compare("1password", "a") < 0
+    assert locale_compare("_x", "-x") < 0
+    assert locale_compare("a", "a") == 0
+    assert locale_compare("a", "A") < 0
+    assert locale_compare("a10", "a2") < 0
+}
+
+test "keys decode like readline" {
+    let k = decode_keys(b"\x1b[A\x1b[B x\r\x7f\x03")
+    assert k.len() == 7
+    assert k[0] is .Up
+    assert k[1] is .Down
+    assert k[2] is .Space
+    assert k[4] is .Return
+    assert k[5] is .Backspace
+    assert k[6] is .Abort
+    assert decode_keys(b"\x1b")[0] is .Exit
+}
+
+test "the screen erases what it drew" {
+    assert clear_for("", 0) == "\x1b[2K\x1b[1G"
+    assert clear_for("", 80) == "\x1b[2K\x1b[G"
+    assert clear_for("a\nb", 80) == "\x1b[2K\x1b[1A\x1b[2K\x1b[G"
+    assert strip_ansi("\x1b[32m✓\x1b[0m x") == "✓ x"
+}
+
+test "filtering keeps the highlighted row" {
+    let items: Vec<CheckboxItem> = [
+        CheckboxItem { name: "git", unavailable: false, manager: .None, install_command: .None, has_defaults: false, has_links: true, is_done: false },
+        CheckboxItem { name: "zsh", unavailable: false, manager: .None, install_command: .None, has_defaults: false, has_links: true, is_done: false },
+    ]
+    let p = new_prompt(items, 0, 0, false)
+    let _ = p.handle(.Down, 0)
+    let _ = p.handle(.Char { s: "z" }, 0)
+    assert p.filtered.len() == 1 && p.cursor == 0
+    let _ = p.handle(.Space, 0)
+    assert p.choices[1].selected
+    let screen = p.handle(.Return, 0)
+    assert screen.contains("✓ Select components to set up › zsh")
+    assert p.closed
+}

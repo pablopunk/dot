@@ -17,13 +17,16 @@ Assert that the first form permits prompt interaction and preserves the selected
 
 ## Verification
 
-Run the focused tests and compiled build:
+dot is written in [Blood](https://blood-lang.org/); install the toolchain `package.blood` pins. Run the unit tests and the end-to-end suites against the compiled binary:
 
 ```bash
-bun test tests/installer.test.ts tests/integration.test.ts tests/terminal.test.ts
-make build
+blood check
+make test        # blood test: unit tests in src/*_tests.blood and inline test blocks
+make e2e         # make build, then tests/e2e.sh, tests/submodules.sh, tests/git-sync.sh
 ```
 
-When a change touches platform-specific launching, run `make build-all` when the required targets are available. Cross-platform targets that cannot run on the current host are compile-only; state that honestly in the change summary and still run the focused runtime checks locally.
+`tests/e2e.sh` holds the stdin/TTY regression cases (pipeline input, shell redirection, terminal fallback, headless runs); add a case there for any change to that boundary.
+
+When a change touches platform-specific launching, run `make build-all` on each platform you can reach: Blood links natively, so every release target builds on its own OS (CI does this in `.github/workflows/build.yml`). Cross-platform targets that cannot run on the current host are compile-only; state that honestly in the change summary and still run the focused runtime checks locally.
 
 Use the existing README for normal CLI usage and `Makefile` targets rather than duplicating project behavior here.

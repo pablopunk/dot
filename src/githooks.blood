@@ -1,0 +1,904 @@
+namespace dot
+
+// Keeps repos inside the dotfiles in sync across machines, as git submodules, through git
+// hooks dot installs in the dotfiles repo. A port of `git-hooks.ts`: same commands, same
+// messages, same pending-retries file.
+
+priv const MARKER: str = "# Installed by dot"
+
+fn hook_names() -> Vec<str> {
+    ["pre-commit", "post-commit", "post-merge", "post-rewrite"]
+}
+
+fn log(message: str) needs { std.sys.Stdio } {
+    err("${color("[dot]", "blue")} $message\n")
+}
+
+fn warn(message: str) needs { std.sys.Stdio } {
+    log("${color("[warn]", "yellow")} $message")
+}
+
+fn trimmed(s: str) -> str {
+    js_trim(s)
+}
+
+pub struct Declared {
+    pub name: str,
+    pub path: str,
+}
+
+/// Submodule name → path, as declared in the .gitmodules of `revision` ("" is the index).
+fn declared_submodules(root: str, revision: str) -> Vec<Declared> needs { Io } fails { Fatal } {
+    let args: Vec<str> = ["config", "-z", "--blob", "$revision:.gitmodules", "--get-regexp", "^submodule\\..*\\.path$$"]
+    let r = git(root, args, !revision.is_empty())?
+    let out: Vec<Declared> = []
+    for entry in r.stdout.split("\0") {
+        if entry.is_empty() {
+            continue
+        }
+        let nl = entry.find("\n") ?? entry.len()
+        let name_end = if nl >= 15 { nl - 5 } else { 10 }
+        let name = if name_end > 10 && entry.len() >= name_end { entry[10..name_end].clone() } else { "" }
+        let path = if nl < entry.len() { entry[(nl + 1)..entry.len()].clone() } else { "" }
+        let replaced = false
+        for d in mut out {
+            if d.name == name {
+                d.path = path.clone()
+                replaced = true
+            }
+        }
+        if !replaced {
+            out.push(Declared { name, path })
+        }
+    }
+    out
+}
+
+/// Repos sitting untracked in the working tree. Git lists them as a single entry ending in "/".
+fn untracked_repos(root: str) -> Vec<str> needs { Io } fails { Fatal } {
+    let args: Vec<str> = ["ls-files", "--others", "--exclude-standard", "-z"]
+    let r = git(root, args, false)?
+    let out: Vec<str> = []
+    for entry in r.stdout.split("\0") {
+        if entry.ends_with("/") {
+            let path = entry[0..(entry.len() - 1)].clone()
+            if exists(path_join3(root, path, ".git")) {
+                out.push(path)
+            }
+        }
+    }
+    out
+}
+
+fn is_url_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0B || b == 0x0C
+}
+
+/// Whether `s` has a character JavaScript's `\s` matches.
+fn has_space(s: str) -> bool {
+    for c in s.chars() {
+        let u: u32 = c
+        if u == 0x09 || u == 0x0A || u == 0x0B || u == 0x0C || u == 0x0D || u == 0x20 || u == 0xA0
+            || u == 0x1680 || (u >= 0x2000 && u <= 0x200A) || u == 0x2028 || u == 0x2029
+            || u == 0x202F || u == 0x205F || u == 0x3000 || u == 0xFEFF {
+            return true
+        }
+    }
+    false
+}
+
+/// `^[^/\\:@\s]+@[^/\\:\s]+:[^\s]+$`: the `git@host:path` form.
+fn is_scp_like(url: str) -> bool {
+    if has_space(url) {
+        return false
+    }
+    let at = url.find("@") ?? url.len()
+    if at == 0 || at >= url.len() {
+        return false
+    }
+    for i in 0..at {
+        let b = url.byte(i)
+        if b == '/' || b == '\\' || b == ':' {
+            return false
+        }
+    }
+    // The host runs to the first `:`, and has no `/`, `\` or `:`.
+    let colon = url.find_from(":", at + 1) ?? url.len()
+    if colon == at + 1 || colon >= url.len() - 1 {
+        return false
+    }
+    for i in (at + 1)..colon {
+        let b = url.byte(i)
+        if b == '/' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+/// Strips `[^/]*@` after the scheme up to the last `@` before the first `/`; `keep_user`
+/// keeps the part before the first `:` (ssh needs its user, but never a password).
+fn strip_credentials(url: str, scheme_end: u64, keep_user: bool) -> str {
+    let slash = url.find_from("/", scheme_end) ?? url.len()
+    let last_at: i64 = -1
+    for i in scheme_end..slash {
+        if url.byte(i) == '@' {
+            last_at = i.to_i64()
+        }
+    }
+    if last_at < 0 {
+        return url.clone()
+    }
+    let at = last_at.to_u64()
+    if keep_user {
+        // `^(ssh:\/\/[^/:@]*):[^/]*@`: a user, a colon, then the password.
+        let j = scheme_end
+        while j < url.len() && url.byte(j) != '/' && url.byte(j) != ':' && url.byte(j) != '@' {
+            j += 1
+        }
+        if j >= url.len() || url.byte(j) != ':' || j > at {
+            return url.clone()
+        }
+        let out = url[0..j].clone()
+        out.push("@")
+        out.push(url[(at + 1)..url.len()])
+        return out
+    }
+    let out = url[0..scheme_end].clone()
+    out.push(url[(at + 1)..url.len()])
+    out
+}
+
+/// The URL to publish for a repo, or none if other machines couldn't clone it or it may
+/// carry a secret we can't safely remove.
+pub fn publishable_url(raw: str) -> Option<str> {
+    let url = js_trim(raw)
+    if is_scp_like(url) {
+        return .Some(url)
+    }
+    let scheme_end: u64 = if url.starts_with("https://") {
+        8
+    } else if url.starts_with("http://") || url.starts_with("git://") {
+        if url.starts_with("http://") { 7 } else { 6 }
+    } else if url.starts_with("ssh://") {
+        6
+    } else {
+        return .None
+    }
+    if url.contains("?") || url.contains("#") || has_space(url) {
+        return .None
+    }
+    .Some(strip_credentials(url, scheme_end, url.starts_with("ssh:")))
+}
+
+/// Runs git in `root` and fails with its message unless it succeeds.
+fn must(root: str, args: [str]) -> str needs { Io } fails { Fatal } {
+    let r = git(root, args, false)?
+    if r.code != 0 {
+        let msg = trimmed(r.stderr)
+        if msg.is_empty() {
+            fail Fatal { msg: "git ${args[0]} failed" }
+        }
+        fail Fatal { msg }
+    }
+    trimmed(r.stdout)
+}
+
+/// `os.tmpdir()`.
+fn tmpdir() -> str needs { std.sys.Env } {
+    let t = std.sys.Env.var_non_empty("TMPDIR") ?? (std.sys.Env.var_non_empty("TMP") ?? (std.sys.Env.var_non_empty("TEMP") ?? "/tmp"))
+    if t.len() > 1 && t.ends_with("/") {
+        return t[0..(t.len() - 1)].clone()
+    }
+    t
+}
+
+/// `fs.mkdtempSync(prefix)`: `prefix` plus six random characters.
+fn mkdtemp(prefix: str) -> str needs { Io, std.sys.Random } fails { Fatal } {
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let tries: u64 = 0
+    while tries < 100 {
+        let bytes = std.sys.Random.bytes(6) ?? [1, 2, 3, 4, 5, 6]
+        let path = prefix.clone()
+        for b in bytes {
+            let k = (b % 62).to_u64()
+            path.push(alphabet[k..(k + 1)])
+        }
+        let made = try {
+            std.sys.Fs.create_dir_mode(path, 0o700)?
+            ""
+        } catch {
+            std.sys.IoError { kind, .. } if kind == std.sys.IoKind.Exists => "again",
+            e => fail fatal_io(e, "mkdtemp", "${prefix}XXXXXX"),
+        }
+        if made.is_empty() {
+            return path
+        }
+        tries += 1
+    }
+    fail Fatal { msg: "EEXIST: file already exists, mkdtemp '${prefix}XXXXXX'" }
+}
+
+fn read_text_or_fail(path: str) -> str needs { std.sys.Fs } fails { Fatal } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: p } => fail fatal_io(std.sys.IoError { kind, path: p }, "open", path),
+        std.Malformed { .. } => {
+            let bytes = std.sys.Fs.read(path) ?? []
+            std.text.from_utf8_lossy(bytes)
+        }
+    }
+}
+
+fn write_or_fail(path: str, text: str) needs { std.sys.Fs } fails { Fatal } {
+    try { write_file(path, text)? } catch {
+        e => fail fatal_io(e, "open", path)
+    }
+}
+
+/// Applies `edits` (`git config` arguments) to .gitmodules, and optionally records a
+/// submodule commit. The index gets everything or nothing: fails if any part fails.
+/// The working tree file is edited separately, so the user's unstaged changes stay unstaged.
+fn update_gitmodules(root: str, edits: [Vec<str>], gitlink: Option<Gitlink>) needs { Io, std.sys.Random } fails { Fatal } {
+    let tmp = mkdtemp(path_join(tmpdir(), "dot-gitmodules-"))?
+    let result = try {
+        let staged = path_join(tmp, "gitmodules")
+        let cat: Vec<str> = ["cat-file", "blob", ":.gitmodules"]
+        let current = git(root, cat, false)?
+        write_or_fail(staged, if current.code == 0 { current.stdout } else { "" })?
+        for edit in edits {
+            let args: Vec<str> = ["config", "-f", staged.clone()]
+            for a in edit {
+                args.push(a.clone())
+            }
+            let _ = must(root, args)?
+        }
+        let hash: Vec<str> = ["hash-object", "-w", "--no-filters", staged.clone()]
+        let blob = must(root, hash)?
+        let idx: Vec<str> = ["update-index", "--add", "--cacheinfo", "100644,$blob,.gitmodules"]
+        if gitlink is .Some(g) {
+            idx.push("--cacheinfo")
+            idx.push("160000,${g.sha},${g.path}")
+        }
+        let _ = must(root, idx)?
+        ""
+    } catch {
+        Fatal { msg } => msg
+    }
+    std.sys.Fs.remove_tree(tmp) ?? ()
+    if !result.is_empty() {
+        fail Fatal { msg: result }
+    }
+
+    for edit in edits {
+        let args: Vec<str> = ["config", "-f", ".gitmodules"]
+        for a in edit {
+            args.push(a.clone())
+        }
+        let r = git(root, args, false)?
+        // A section to remove may already be gone from the working tree.
+        if r.code != 0 && edit[0] != "--remove-section" {
+            warn(".gitmodules was committed correctly, but your copy has other edits and couldn't be updated")
+            return
+        }
+    }
+}
+
+fn absolute_git_dir(dir: str, isolated: bool) -> str needs { Io } fails { Fatal } {
+    let args: Vec<str> = ["rev-parse", "--absolute-git-dir"]
+    trimmed(git(dir, args, isolated)?.stdout)
+}
+
+/// True while git is in the middle of a merge, rebase, cherry-pick or revert.
+fn operation_in_progress(root: str) -> bool needs { Io } fails { Fatal } {
+    let gd = absolute_git_dir(root, false)?
+    let names: Vec<str> = ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply"]
+    for n in names {
+        if exists(path_join(gd, n)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a ref under one of `namespaces` contains `sha`.
+fn is_contained_in(dir: str, sha: str, namespaces: [str]) -> bool needs { Io } fails { Fatal } {
+    let args: Vec<str> = ["for-each-ref", "--contains", sha.clone(), "--count=1"]
+    for n in namespaces {
+        args.push(n.clone())
+    }
+    trimmed(git(dir, args, true)?.stdout) != ""
+}
+
+fn register_repos(root: str) needs { Io, std.sys.Random } fails { Fatal } {
+    let gitlinks = submodule_commits(root, false)?
+    let declared = declared_submodules(root, "")?
+
+    for d in declared {
+        if gitlink_of(gitlinks, d.path).is_some() || exists(path_join3(root, d.path, ".git")) {
+            continue
+        }
+        let edit: Vec<Vec<str>> = [["--remove-section", "submodule.${d.name}"]]
+        let failed = try { update_gitmodules(root, edit, .None)?; "" } catch { Fatal { msg } => msg }
+        if failed.is_empty() {
+            log("forgot ${d.path}")
+        } else {
+            warn("couldn't forget ${d.path}: $failed")
+        }
+    }
+
+    let known: Set<str> = Set.new()
+    for d in declared {
+        known.insert(d.path.clone())
+    }
+    let candidates: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for g in gitlinks {
+        if seen.insert(g.path.clone()) {
+            candidates.push(g.path.clone())
+        }
+    }
+    for p in untracked_repos(root)? {
+        if seen.insert(p.clone()) {
+            candidates.push(p.clone())
+        }
+    }
+    for path in candidates {
+        let dir = path_join(root, path)
+        if known.contains(path) || !exists(path_join(dir, ".git")) {
+            continue
+        }
+
+        // Read from config: `remote get-url` would apply this machine's insteadOf rewrites.
+        let get: Vec<str> = ["config", "--get", "remote.origin.url"]
+        let remote = git(dir, get, true)?
+        let .Some(url) = publishable_url(remote.stdout) else {
+            warn("$path has no origin URL that is safe to share, other machines won't get it")
+            continue
+        }
+
+        // If the user already staged a commit for it, that is the one they want.
+        let staged = gitlink_of(gitlinks, path)
+        let sha = match staged {
+            .Some(s) => s.clone(),
+            .None => {
+                let rp: Vec<str> = ["rev-parse", "--verify", "-q", "HEAD"]
+                let head = git(dir, rp, true)?
+                if head.code != 0 {
+                    continue
+                }
+                trimmed(head.stdout)
+            }
+        }
+        let edits: Vec<Vec<str>> = [["submodule.$path.path", path.clone()], ["submodule.$path.url", url.clone()]]
+        let failed = try {
+            update_gitmodules(root, edits, .Some(Gitlink { path: path.clone(), sha: sha.clone() }))?
+            ""
+        } catch {
+            Fatal { msg } => msg
+        }
+        if !failed.is_empty() {
+            let note = if staged.is_some() { " (you staged it, so the commit has it without a URL)" } else { "" }
+            warn("couldn't save $path, other machines won't get it$note: $failed")
+            continue
+        }
+        log("saved $path")
+
+        // A tag proves nothing here: it may exist only on this machine.
+        let ns: Vec<str> = ["refs/remotes"]
+        if !is_contained_in(dir, sha, ns)? {
+            warn("$path seems to have unpushed commits, push them or other machines can't clone it")
+        }
+    }
+}
+
+/// The commit the current branch was on before the merge or rebase that just finished.
+fn previous_tip(root: str) -> Option<str> needs { Io } fails { Fatal } {
+    // The branch's reflog, because commands run during a rebase can overwrite ORIG_HEAD.
+    let sr: Vec<str> = ["symbolic-ref", "-q", "HEAD"]
+    let branch = git(root, sr, false)?
+    if branch.code == 0 {
+        let rp: Vec<str> = ["rev-parse", "-q", "--verify", "${trimmed(branch.stdout)}@{1}"]
+        let tip = git(root, rp, false)?
+        if tip.code == 0 {
+            return .Some(trimmed(tip.stdout))
+        }
+    }
+    let ro: Vec<str> = ["rev-parse", "-q", "--verify", "ORIG_HEAD"]
+    let orig = git(root, ro, false)?
+    if orig.code == 0 { .Some(trimmed(orig.stdout)) } else { .None }
+}
+
+fn has_modules_segment(p: str) -> bool {
+    p.contains("/modules/") || p.contains("\\modules\\") || p.contains("/modules\\") || p.contains("\\modules/")
+}
+
+/// Moves git metadata kept in the outer repo's .git/modules back inside `dir`, so the
+/// folder works on its own. Returns the path of every repo in it, itself included.
+fn make_standalone(dir: str) -> Vec<str> needs { Io } fails { Fatal } {
+    let repos: Vec<str> = [""]
+    for nested in list_submodules(dir, true)? {
+        if !exists(path_join3(dir, nested, ".git")) {
+            continue
+        }
+        for repo in make_standalone(path_join(dir, nested))? {
+            repos.push(path_join(nested, repo))
+        }
+    }
+
+    let dot_git = path_join(dir, ".git")
+    let kind = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dot_git))?.kind } catch {
+        e => fail fatal_io(e, "stat", dot_git)
+    }
+    if kind != std.sys.FileKind.File {
+        return repos
+    }
+    let git_dir = absolute_git_dir(dir, true)?
+    if !has_modules_segment(git_dir) {
+        return repos // a worktree of some other repo
+    }
+
+    let pointer = try { std.sys.Fs.read(dot_git)? } catch {
+        e => fail fatal_io(e, "open", dot_git)
+    }
+    try { std.sys.Fs.remove(dot_git)? } catch {
+        e => fail fatal_io(e, "rm", dot_git)
+    }
+    let moved = try { std.sys.Fs.rename(git_dir, dot_git)?; "" } catch {
+        e => io_message2(e, "rename", git_dir, dot_git)
+    }
+    if !moved.is_empty() {
+        write_file(dot_git, pointer) ?? ()
+        fail Fatal { msg: moved }
+    }
+    // From the parent folder: git won't even start in `dir` while core.worktree is stale.
+    let args: Vec<str> = ["config", "-f", path_join(dot_git, "config"), "--unset", "core.worktree"]
+    let _ = git(path_dirname(dir), args, true)?
+    repos
+}
+
+/// Puts away in `trash` a submodule of `parent` that was in commit `base` but isn't any more.
+fn remove_repo(parent: str, path: str, base: str, trash: str, label: str) needs { Io, std.sys.Random } fails { Fatal } {
+    // Git leaves the folder behind and the next commit would save it again.
+    // Move it rather than delete it, in case it has local work.
+    try { std.sys.Fs.make_dir_all(trash)? } catch {
+        e => fail fatal_io(e, "mkdir", trash)
+    }
+    let name = path_basename(path)
+    let kept = path_join(mkdtemp(path_join(trash, "$name-"))?, name)
+    let from = path_join(parent, path)
+    let repos = make_standalone(from)?
+    try { std.sys.Fs.rename(from, kept)? } catch {
+        e => fail Fatal { msg: io_message2(e, "rename", from, kept) }
+    }
+    // Worktrees made from these repos still point at the old location.
+    for repo in repos {
+        let wr: Vec<str> = ["worktree", "repair"]
+        let _ = git(path_join(kept, repo), wr, true)?
+    }
+    // Forget its local settings too, or adding it again later would reuse the old URL.
+    for d in declared_submodules(parent, base)? {
+        if d.path == path {
+            let rs: Vec<str> = ["config", "--remove-section", "submodule.${d.name}"]
+            let _ = git(parent, rs, true)?
+        }
+    }
+    log("removed $label (kept in $kept)")
+}
+
+/// An update that failed, to be tried again. `parent` is relative to the dotfiles repo.
+pub struct PendingUpdate {
+    pub parent: str,
+    pub path: str,
+    pub from: Option<str>,
+    pub to: str,
+}
+
+pub struct SyncContext {
+    pub root: str,
+    pub trash: str,
+    /// Failed in earlier syncs.
+    pub pending: Vec<PendingUpdate>,
+    /// Failed in this one.
+    pub failed: Vec<PendingUpdate>,
+}
+
+fn sync_error(label: str, msg: str) needs { std.sys.Stdio } {
+    log("${color("[error]", "red")} couldn't sync $label: $msg")
+}
+
+/// Updates one repo, remembering it for later if it fails.
+fn try_update(mut ctx: SyncContext, parent: str, path: str, from_in: Option<str>, to: str) needs { Io, std.sys.Random } fails { Fatal } {
+    let rel = path_relative("/", ctx.root, parent)
+    let label = path_join(rel, path)
+    // If the update to `from` never happened, the repo is still on the commit before it.
+    let from = from_in.clone()
+    if from_in is .Some(f) {
+        for p in ctx.pending {
+            if p.parent == rel && p.path == path && p.to == f {
+                from = p.from.clone()
+                break
+            }
+        }
+    }
+    let failed = try {
+        update_repo(mut ctx, parent, path, from, to, label)?
+        ""
+    } catch {
+        Fatal { msg } => msg
+    }
+    if failed.is_empty() {
+        return
+    }
+    sync_error(label, failed)
+    ctx.failed.push(PendingUpdate { parent: rel, path: path.clone(), from, to: to.clone() })
+    log("dot will try $label again on your next pull, link or install")
+}
+
+fn json_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+    b.to_str() ?? "\"\""
+}
+
+/// `JSON.stringify(failed)`.
+fn encode_pending(list: [PendingUpdate]) -> str {
+    let out = "["
+    let first = true
+    for p in list {
+        if !first {
+            out.push(",")
+        }
+        first = false
+        out.push("{\"parent\":${json_str(p.parent)},\"path\":${json_str(p.path)}")
+        if p.from is .Some(f) {
+            out.push(",\"from\":${json_str(f)}")
+        }
+        out.push(",\"to\":${json_str(p.to)}}")
+    }
+    out.push("]")
+    out
+}
+
+fn json_field(v: std.json.Value, key: str) -> Option<str> {
+    let .Some(f) = v.get_view(key) else { return .None }
+    f.as_str()
+}
+
+/// Reads the pending-retries file; a truncated or odd file means nothing to retry.
+fn decode_pending(text: str) -> Vec<PendingUpdate> {
+    let out: Vec<PendingUpdate> = []
+    let v = try { std.json.Value.parse(text)? } catch { _ => return out }
+    if !v.is_array() {
+        return out
+    }
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { continue }
+        out.push(PendingUpdate {
+            parent: json_field(item, "parent") ?? "",
+            path: json_field(item, "path") ?? "",
+            from: json_field(item, "from"),
+            to: json_field(item, "to") ?? "",
+        })
+    }
+    out
+}
+
+/// Runs the pulled-repo updates (when `diff` is given), then retries the updates that
+/// failed in earlier syncs and saves what still fails.
+fn with_retries(root: str, diff: str, base: str) needs { Io, std.sys.Random } fails { Fatal } {
+    let gd = absolute_git_dir(root, false)?
+    let file = path_join(gd, "dot-pending-repos.json")
+    let pending: Vec<PendingUpdate> = []
+    if exists(file) {
+        let text = read_text_or_fail(file)?
+        pending = decode_pending(text)
+    }
+
+    let ctx = SyncContext { root: root.clone(), trash: path_join(gd, "removed-submodules"), pending, failed: [] }
+    if !base.is_empty() {
+        apply_diff(mut ctx, root, diff, base)?
+    }
+    let earlier: Vec<PendingUpdate> = []
+    for p in ctx.pending {
+        earlier.push(PendingUpdate { parent: p.parent.clone(), path: p.path.clone(), from: p.from.clone(), to: p.to.clone() })
+    }
+    for p in earlier {
+        let again = ctx.failed.find_index { f => f.parent == p.parent && f.path == p.path }
+        if again.is_some() {
+            continue
+        }
+        let dir = path_join(root, p.parent)
+        // Only if that commit is still the one we should be on.
+        if !exists(dir) {
+            continue
+        }
+        let now = gitlink_of(submodule_commits(dir, true)?, p.path)
+        if now != .Some(p.to.clone()) {
+            continue
+        }
+        try_update(mut ctx, dir, p.path, p.from, p.to)?
+    }
+
+    if !ctx.failed.is_empty() {
+        write_or_fail(file, encode_pending(ctx.failed))?
+    } else {
+        std.sys.Fs.remove(file) ?? ()
+    }
+}
+
+fn split_fields(s: str) -> Vec<str> {
+    s.split("\0")
+}
+
+fn apply_diff(mut ctx: SyncContext, root: str, diff: str, base: str) needs { Io, std.sys.Random } fails { Fatal } {
+    let fields = split_fields(diff)
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let head = fields[i].clone()
+        let rest = if head.len() > 0 { head[1..head.len()].clone() } else { "" }
+        let parts = rest.split(" ")
+        let old_mode = parts.get_cloned(0) ?? ""
+        let new_mode = parts.get_cloned(1) ?? ""
+        let old_sha = parts.get_cloned(2) ?? ""
+        let new_sha = parts.get_cloned(3) ?? ""
+        let path = fields[i + 1].clone()
+        if new_mode == "160000" {
+            try_update(mut ctx, root, path, .Some(old_sha), new_sha)?
+        } else if old_mode == "160000" && new_mode == "000000" && exists(path_join3(root, path, ".git")) {
+            let failed = try { remove_repo(root, path, base, ctx.trash, path)?; "" } catch { Fatal { msg } => msg }
+            if !failed.is_empty() {
+                sync_error(path, failed)
+            }
+        }
+        i += 2
+    }
+}
+
+/// Brings the submodule at `path` of the repo `parent` from commit `old_sha` to `new_sha`,
+/// without ever dropping local work: unpushed commits, edits or ignored files.
+fn update_repo(mut ctx: SyncContext, parent: str, path: str, old_sha: Option<str>, new_sha: str, label: str) needs { Io, std.sys.Random } fails { Fatal } {
+    let dir = path_join(parent, path)
+    if !exists(path_join(dir, ".git")) {
+        log("cloning $label")
+        let args: Vec<str> = ["submodule", "update", "--init", "--recursive", "--", path.clone()]
+        let r = git(parent, args, true)?
+        if r.code != 0 {
+            fail Fatal { msg: trimmed(r.stderr) }
+        }
+        return
+    }
+
+    let rp: Vec<str> = ["rev-parse", "HEAD"]
+    let head = trimmed(git(dir, rp, true)?.stdout)
+    if head == new_sha {
+        return
+    }
+    // Moving off commits that no remote branch or tag holds on to could lose them.
+    let ns: Vec<str> = ["refs/remotes", "refs/tags"]
+    if old_sha != .Some(head.clone()) && !is_contained_in(dir, head, ns)? {
+        warn("$label has commits you haven't pushed, so it wasn't updated")
+        return
+    }
+
+    log("updating $label")
+    // Some servers only offer branches, so ask for the exact commit last.
+    for round in 0..2 {
+        let ce: Vec<str> = ["cat-file", "-e", "$new_sha^{commit}"]
+        if git(dir, ce, true)?.code == 0 {
+            break
+        }
+        let fetch: Vec<str> = ["fetch", "-q", "--no-recurse-submodules", "origin"]
+        if round == 1 {
+            fetch.push(new_sha.clone())
+        }
+        let r = git(dir, fetch, true)?
+        if r.code != 0 && round == 1 {
+            fail Fatal { msg: trimmed(r.stderr) }
+        }
+    }
+
+    // Not `git submodule update`: it overwrites ignored files and moves nested repos unchecked.
+    let before = submodule_commits(dir, true)?
+    let co: Vec<str> = ["checkout", "-q", "--detach", "--no-overwrite-ignore", "--no-recurse-submodules", new_sha.clone()]
+    let r = git(dir, co, true)?
+    if r.code != 0 {
+        fail Fatal { msg: trimmed(r.stderr) }
+    }
+    let after = submodule_commits(dir, true)?
+
+    for b in before {
+        if gitlink_of(after, b.path).is_some() || !exists(path_join3(dir, b.path, ".git")) {
+            continue
+        }
+        let nested_label = "$label/${b.path}"
+        let failed = try { remove_repo(dir, b.path, head, ctx.trash, nested_label)?; "" } catch { Fatal { msg } => msg }
+        if !failed.is_empty() {
+            sync_error(nested_label, failed)
+        }
+    }
+    for a in after {
+        let was = gitlink_of(before, a.path)
+        if was == .Some(a.sha.clone()) && exists(path_join3(dir, a.path, ".git")) {
+            continue
+        }
+        try_update(mut ctx, dir, a.path, was, a.sha)?
+    }
+}
+
+/// Applies the submodule changes between `base` and HEAD. Other submodules are left alone.
+fn apply_pulled_repos(root: str, base: Option<str>) needs { Io, std.sys.Random } fails { Fatal } {
+    let rp: Vec<str> = ["rev-parse", "HEAD"]
+    let head = trimmed(git(root, rp, false)?.stdout)
+    let b = base ?? ""
+    if b.is_empty() || b == head {
+        if !list_submodules(root, false)?.is_empty() {
+            warn("couldn't tell what changed, so repos inside your dotfiles weren't updated. Run git submodule update to do it yourself")
+        }
+        return
+    }
+    let args: Vec<str> = ["diff", "--raw", "--no-renames", "--no-abbrev", "-z", b.clone(), "HEAD"]
+    let diff = git(root, args, false)?.stdout
+    with_retries(root, diff, b)?
+}
+
+/// Entry point for the installed hooks. Never fails: dot must not block a commit or a pull.
+pub fn run_git_hook(hook: Option<str>, args: [str], root: str) needs { Io, std.sys.Random } {
+    let name = hook ?? "undefined"
+    let first = if args.len() > 0 { args[0].clone() } else { "" }
+    let result = try {
+        if name == "pre-commit" {
+            // `git commit <path>` builds a throwaway index, so staging anything there would be lost.
+            let index = std.sys.Env.var("GIT_INDEX_FILE") ?? ""
+            if !index.contains("next-index-") {
+                // Mid-merge, repos the other side removed are still on disk and would be saved again.
+                if !operation_in_progress(root)? {
+                    register_repos(root)?
+                }
+            }
+        } else if name == "post-commit" {
+            // Finishing a merge that had conflicts is a commit: git doesn't run post-merge for it.
+            // The reflog tells it apart from amending a merge, which must not move anything.
+            let rl: Vec<str> = ["reflog", "-1", "--format=%gs", "HEAD"]
+            let r = git(root, rl, false)?
+            if r.stdout.starts_with("commit (merge)") {
+                apply_pulled_repos(root, .Some("HEAD^1"))?
+            }
+        } else if (name == "post-merge" && first != "1") || (name == "post-rewrite" && first == "rebase") {
+            // post-merge gets "1" for a squash, which doesn't move the branch.
+            let tip = previous_tip(root)?
+            apply_pulled_repos(root, tip)?
+        }
+        ""
+    } catch {
+        Fatal { msg } => msg
+    }
+    if !result.is_empty() {
+        log("${color("[error]", "red")} $name: $result")
+    }
+}
+
+fn shell_quote(path: str) -> str {
+    let p = path.replace("\\", "/").replace("'", "'\\''")
+    "'$p'"
+}
+
+/// The script dot puts in each hook. Always succeeds: a missing or older dot must not block git.
+pub fn hook_script(hook: str, exe: str) -> str {
+    let q = shell_quote(exe)
+    "#!/bin/sh\n$MARKER. Keeps repos inside your dotfiles in sync.\nif [ ! -x $q ]; then\n  echo \"[dot] dot has moved, so repos inside your dotfiles aren't syncing. Run dot -l <name> to fix it.\" >&2\n  exit 0\nfi\n$q --git-hook $hook \"$$@\" || true\n"
+}
+
+/// Gets the dotfiles repo at `dir` ready to sync the repos inside it.
+pub fn set_up_repo_sync(dir: str, options: RunOptions, exe: str) needs { Io, std.sys.Random } fails { Fatal } {
+    if options.dry_run || which("git").is_none() {
+        return
+    }
+    let tl: Vec<str> = ["rev-parse", "--show-toplevel"]
+    let top = git(dir, tl, false)?
+    if top.code != 0 {
+        return
+    }
+    let root = trimmed(top.stdout)
+    let failed = try {
+        install_git_hooks(root, exe)?
+        with_retries(root, "", "")?
+        ""
+    } catch {
+        Fatal { msg } => msg
+    }
+    if !failed.is_empty() {
+        // Linking and installing still work without it.
+        warn("couldn't set up syncing for repos inside your dotfiles: $failed")
+    }
+}
+
+/// Writes a hook, creating it executable; an existing file keeps its mode, like `writeFileSync`.
+fn write_hook(path: str, script: str) needs { std.sys.Fs } fails { Fatal } {
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o755)? } catch {
+        e => fail fatal_io(e, "open", path)
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.write_all(fd, script)? } catch {
+        e => fail fatal_io(e, "write", path)
+    }
+}
+
+/// Installs dot's git hooks. This happens even before the dotfiles contain other repos,
+/// so that the first one added on another machine arrives with a pull.
+fn install_git_hooks(root: str, exe: str) needs { Io } fails { Fatal } {
+    let has_repos = !list_submodules(root, false)?.is_empty() || !untracked_repos(root)?.is_empty()
+
+    let hp: Vec<str> = ["config", "--get", "core.hooksPath"]
+    if git(root, hp, false)?.code == 0 {
+        if has_repos {
+            warn("core.hooksPath is set, so repos inside your dotfiles won't sync automatically")
+        }
+        return
+    }
+
+    let gp: Vec<str> = ["rev-parse", "--git-path", "hooks"]
+    let rel = trimmed(git(root, gp, false)?.stdout)
+    let parts: Vec<str> = [root.clone(), rel]
+    let hooks_dir = path_resolve(root, parts)
+    try { std.sys.Fs.make_dir_all(hooks_dir)? } catch {
+        e => fail fatal_io(e, "mkdir", hooks_dir)
+    }
+    let foreign: Set<str> = Set.new()
+    for hook in hook_names() {
+        let path = path_join(hooks_dir, hook)
+        let current: Option<str> = if exists(path) { .Some(read_text_or_fail(path)?) } else { .None }
+        if current is .Some(text) {
+            if !text.contains(MARKER) {
+                if has_repos {
+                    warn("$path is not dot's, leaving it alone; repos inside your dotfiles may not sync")
+                }
+                foreign.insert(hook.clone())
+                continue
+            }
+        }
+        let script = hook_script(hook, exe)
+        if current != .Some(script.clone()) {
+            write_hook(path, script)?
+        }
+    }
+    // dot handles these, so silence git's lecture about them.
+    let advice: Vec<str> = ["config", "advice.addEmbeddedRepo", "false"]
+    let _ = git(root, advice, false)?
+    // Our hooks fetch them. If git does it too, one unreachable repo aborts the whole pull.
+    // The user's own hooks may rely on git's fetch, so leave it alone with those.
+    let ours = !foreign.contains("post-merge") && !foreign.contains("post-rewrite")
+    let fr: Vec<str> = ["config", "--get", "fetch.recurseSubmodules"]
+    if ours && git(root, fr, false)?.code != 0 {
+        let set: Vec<str> = ["config", "fetch.recurseSubmodules", "false"]
+        let _ = git(root, set, false)?
+    }
+}
+
+test "publishable urls drop secrets" {
+    assert publishable_url("git@github.com:a/b.git\n") == .Some("git@github.com:a/b.git")
+    assert publishable_url("https://user:tok@github.com/a/b") == .Some("https://github.com/a/b")
+    assert publishable_url("ssh://git:pw@host/x") == .Some("ssh://git@host/x")
+    assert publishable_url("ssh://git@host/x") == .Some("ssh://git@host/x")
+    assert publishable_url("https://github.com/a/b?x=1") == .None
+    assert publishable_url("/local/path") == .None
+    assert publishable_url("file:///x") == .None
+    assert publishable_url("") == .None
+}
+
+test "pending updates round-trip as JSON" {
+    let list: Vec<PendingUpdate> = [
+        PendingUpdate { parent: "", path: "a/b", from: .Some("111"), to: "222" },
+        PendingUpdate { parent: "x", path: "q\"z", from: .None, to: "333" },
+    ]
+    let text = encode_pending(list)
+    assert text == "[{\"parent\":\"\",\"path\":\"a/b\",\"from\":\"111\",\"to\":\"222\"},{\"parent\":\"x\",\"path\":\"q\\\"z\",\"to\":\"333\"}]"
+    let back = decode_pending(text)
+    assert back.len() == 2 && back[1].path == "q\"z" && back[1].from.is_none() && back[0].from == .Some("111")
+    assert decode_pending("[{\"par").len() == 0
+}
+
+test "hook script calls dot back" {
+    let s = hook_script("post-merge", "/home/me/it's/dot")
+    assert s.contains("'/home/me/it'\\''s/dot' --git-hook post-merge \"$$@\" || true\n")
+    assert s.starts_with("#!/bin/sh\n# Installed by dot. Keeps")
+}

@@ -1,0 +1,6 @@
+namespace dot
+
+/// The release this binary was built from; `make build` writes it in.
+pub fn version() -> str {
+    "dev"
+}

@@ -1,0 +1,44 @@
+namespace dot
+
+/// The ANSI code dot uses for a color name, as `ui.ts` had it.
+fn color_code(c: str) -> str {
+    if c == "green" {
+        "32"
+    } else if c == "red" {
+        "31"
+    } else if c == "yellow" {
+        "33"
+    } else if c == "blue" {
+        "34"
+    } else if c == "cyan" {
+        "36"
+    } else if c == "bold" {
+        "1"
+    } else if c == "dim" {
+        "2"
+    } else {
+        "0"
+    }
+}
+
+/// Wraps `s` in an ANSI color. Always colors, whatever the terminal: dot's output did too.
+pub fn color(s: str, c: str) -> str {
+    let code = color_code(c)
+    "\x1b[${code}m$s\x1b[0m"
+}
+
+/// Writes to stdout, ignoring a closed pipe like `process.stdout.write` would.
+pub fn out(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) ?? ()
+}
+
+/// Writes to stderr.
+pub fn err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_err_bytes(s) ?? ()
+}
+
+test "color wraps in ANSI codes" {
+    assert color("hi", "green") == "\x1b[32mhi\x1b[0m"
+    assert color("x", "nope") == "\x1b[0mx\x1b[0m"
+    assert color("b", "bold") == "\x1b[1mb\x1b[0m"
+}

@@ -1,0 +1,295 @@
+namespace dot
+
+@derive(Copy, Eq)
+pub enum Mode {
+    Interactive,
+    Direct,
+    Meta,
+}
+
+@derive(Copy, Eq)
+pub enum Meta {
+    None,
+    Help,
+    Version,
+    Upgrade,
+}
+
+pub struct ParsedArgs {
+    pub mode: Mode,
+    pub meta: Meta,
+    pub install: Vec<str>,
+    pub uninstall: Vec<str>,
+    pub link: Vec<str>,
+    pub postinstall: Vec<str>,
+    pub postlink: Vec<str>,
+    pub export_defaults: bool,
+    pub import_defaults: bool,
+    pub list: bool,
+    pub dry_run: bool,
+    pub verbose: bool,
+    /// An action flag given without a name, which opens the checklist for that action.
+    pub interactive_action: Option<str>,
+}
+
+/// A command line that can't be parsed. `main` reports it as `Fatal: <msg>`.
+@derive(Show)
+pub struct CliError {
+    pub msg: str,
+}
+
+fn is_valid_flag(name: str) -> bool {
+    name == "install" || name == "uninstall" || name == "link" || name == "postinstall"
+        || name == "postlink" || name == "defaults-export" || name == "defaults-import"
+        || name == "list" || name == "upgrade" || name == "dry-run" || name == "verbose"
+        || name == "help" || name == "version"
+}
+
+fn short_flag(ch: str) -> str {
+    if ch == "i" {
+        "install"
+    } else if ch == "u" {
+        "uninstall"
+    } else if ch == "l" {
+        "link"
+    } else if ch == "e" {
+        "defaults-export"
+    } else if ch == "I" {
+        "defaults-import"
+    } else if ch == "v" {
+        "verbose"
+    } else if ch == "h" {
+        "help"
+    } else {
+        ""
+    }
+}
+
+fn is_value_flag(name: str) -> bool {
+    name == "install" || name == "uninstall" || name == "link" || name == "postinstall" || name == "postlink"
+}
+
+fn is_bool_action(name: str) -> bool {
+    name == "defaults-export" || name == "defaults-import" || name == "list" || name == "upgrade"
+}
+
+fn push_value(mut r: ParsedArgs, name: str, v: str) {
+    if name == "install" {
+        r.install.push(v.clone())
+    } else if name == "uninstall" {
+        r.uninstall.push(v.clone())
+    } else if name == "link" {
+        r.link.push(v.clone())
+    } else if name == "postinstall" {
+        r.postinstall.push(v.clone())
+    } else {
+        r.postlink.push(v.clone())
+    }
+}
+
+fn meta_args(move r: ParsedArgs, m: Meta) -> ParsedArgs {
+    ParsedArgs { mode: .Meta, meta: m, ..r }
+}
+
+/// Parses the arguments after the program name. Same rules as `cli.ts`.
+pub fn parse_args(argv: [str]) -> ParsedArgs fails { CliError } {
+    let r = ParsedArgs {
+        mode: .Interactive,
+        meta: .None,
+        install: [],
+        uninstall: [],
+        link: [],
+        postinstall: [],
+        postlink: [],
+        export_defaults: false,
+        import_defaults: false,
+        list: false,
+        dry_run: false,
+        verbose: false,
+        interactive_action: .None,
+    }
+    let has_action = false
+    let i: u64 = 0
+    let n = argv.len()
+    while i < n {
+        let arg = argv[i].clone()
+        if arg.starts_with("--") {
+            let name = arg[2..arg.len()].clone()
+            if !is_valid_flag(name) {
+                fail CliError { msg: "Unknown flag: --$name" }
+            }
+            if name == "help" {
+                return meta_args(move r, .Help)
+            }
+            if name == "version" {
+                return meta_args(move r, .Version)
+            }
+            if name == "upgrade" {
+                return meta_args(move r, .Upgrade)
+            }
+            if is_value_flag(name) {
+                if i + 1 >= n || argv[i + 1].starts_with("-") {
+                    if name == "install" {
+                        fail CliError { msg: "Flag --install requires a component name" }
+                    }
+                    r.interactive_action = .Some(name.clone())
+                    has_action = true
+                } else {
+                    i += 1
+                    push_value(mut r, name, argv[i])
+                    has_action = true
+                }
+            } else if is_bool_action(name) {
+                if name == "list" {
+                    r.list = true
+                }
+                if name == "defaults-export" {
+                    r.export_defaults = true
+                }
+                if name == "defaults-import" {
+                    r.import_defaults = true
+                }
+                has_action = true
+            } else if name == "dry-run" {
+                r.dry_run = true
+            } else if name == "verbose" {
+                r.verbose = true
+            }
+        } else if arg.starts_with("-") && js_len(arg) > 1 {
+            let flags = utf16(arg)
+            let j: u64 = 1
+            while j < flags.len() {
+                let ch = unit_str(flags[j])
+                let resolved = short_flag(ch)
+                if resolved.is_empty() {
+                    fail CliError { msg: "Unknown flag: -$ch" }
+                }
+                if resolved == "help" {
+                    return meta_args(move r, .Help)
+                }
+                if is_value_flag(resolved) {
+                    if j < flags.len() - 1 {
+                        fail CliError { msg: "Flag -$ch requires a value and cannot be combined" }
+                    }
+                    if i + 1 >= n || argv[i + 1].starts_with("-") {
+                        if resolved == "install" {
+                            fail CliError { msg: "Flag -i requires a component name" }
+                        }
+                        r.interactive_action = .Some(resolved.clone())
+                        has_action = true
+                    } else {
+                        i += 1
+                        push_value(mut r, resolved, argv[i])
+                        has_action = true
+                    }
+                } else if is_bool_action(resolved) {
+                    if resolved == "defaults-export" {
+                        r.export_defaults = true
+                    }
+                    if resolved == "defaults-import" {
+                        r.import_defaults = true
+                    }
+                    has_action = true
+                } else if resolved == "verbose" {
+                    r.verbose = true
+                }
+                j += 1
+            }
+        } else {
+            // Bare names are shorthand for --install: `dot omarchy neovim` runs the
+            // full setup (install, defaults, link, postinstall, postlink) for each.
+            r.install.push(arg.clone())
+            has_action = true
+        }
+        i += 1
+    }
+
+    let no_lists = r.install.is_empty() && r.uninstall.is_empty() && r.link.is_empty()
+        && r.postinstall.is_empty() && r.postlink.is_empty() && !r.export_defaults
+        && !r.import_defaults && !r.list
+    if !has_action {
+        r.mode = .Interactive
+    } else if r.interactive_action.is_some() && no_lists {
+        r.mode = .Interactive
+    } else {
+        r.mode = .Direct
+    }
+    r
+}
+
+/// One UTF-16 unit as text (a lone surrogate becomes U+FFFD, as it can't be UTF-8).
+fn unit_str(u: u32) -> str {
+    let s = ""
+    if u >= 0xD800 && u <= 0xDFFF {
+        s.push("\u{FFFD}")
+    } else {
+        let c: std.text.Char = std.text.scalar_char(1, 1, u, true)
+        std.text.push_char(mut s, c)
+    }
+    s
+}
+
+test "no arguments is interactive" {
+    let empty: Vec<str> = []
+    let r = parse_args(empty)?
+    assert r.mode == Mode.Interactive
+}
+
+test "bare names install" {
+    let a: Vec<str> = ["omarchy", "neovim", "-v"]
+    let r = parse_args(a)?
+    assert r.mode == Mode.Direct
+    assert r.install.len() == 2 && r.install[1] == "neovim"
+    assert r.verbose
+}
+
+test "flags with values" {
+    let a: Vec<str> = ["-i", "zsh", "--link", "git", "-vu", "x", "--dry-run"]
+    let r = parse_args(a)?
+    assert r.install[0] == "zsh" && r.link[0] == "git" && r.uninstall[0] == "x"
+    assert r.dry_run && r.verbose && r.mode == Mode.Direct
+}
+
+test "an action without a name opens the checklist" {
+    let a: Vec<str> = ["--uninstall", "-v"]
+    let r = parse_args(a)?
+    assert r.mode == Mode.Interactive
+    assert r.interactive_action == .Some("uninstall")
+}
+
+test "install needs a name" {
+    let a: Vec<str> = ["-i"]
+    let msg = try { let _ = parse_args(a)?; "" } catch { CliError { msg } => msg }
+    assert msg == "Flag -i requires a component name"
+    let b: Vec<str> = ["--install", "-v"]
+    let msg2 = try { let _ = parse_args(b)?; "" } catch { CliError { msg } => msg }
+    assert msg2 == "Flag --install requires a component name"
+}
+
+test "unknown and combined flags fail" {
+    let a: Vec<str> = ["-x"]
+    let m1 = try { let _ = parse_args(a)?; "" } catch { CliError { msg } => msg }
+    assert m1 == "Unknown flag: -x"
+    let b: Vec<str> = ["--nope"]
+    let m2 = try { let _ = parse_args(b)?; "" } catch { CliError { msg } => msg }
+    assert m2 == "Unknown flag: --nope"
+    let c: Vec<str> = ["-iv", "zsh"]
+    let m3 = try { let _ = parse_args(c)?; "" } catch { CliError { msg } => msg }
+    assert m3 == "Flag -i requires a value and cannot be combined"
+}
+
+test "meta flags stop parsing" {
+    let a: Vec<str> = ["-v", "--version", "--nope"]
+    let r = parse_args(a)?
+    assert r.mode == Mode.Meta && r.meta == Meta.Version
+    let b: Vec<str> = ["-vh"]
+    assert parse_args(b)?.meta == Meta.Help
+    let c: Vec<str> = ["--upgrade"]
+    assert parse_args(c)?.meta == Meta.Upgrade
+}
+
+test "a lone dash is a name" {
+    let a: Vec<str> = ["-"]
+    let r = parse_args(a)?
+    assert r.install.len() == 1 && r.install[0] == "-"
+}

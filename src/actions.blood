@@ -1,0 +1,316 @@
+namespace dot
+
+@derive(Copy)
+pub struct RunOptions {
+    pub dry_run: bool,
+    pub verbose: bool,
+    /// Whether commands get this process's stdin (a terminal, or the pipe it was given).
+    pub interactive: bool,
+    pub report: bool,
+}
+
+/// How one step went. `failed` steps count as failures unless they were a dry run.
+@derive(Copy)
+pub struct StepResult {
+    pub failed: bool,
+    pub dry_run: bool,
+}
+
+pub fn ok_step() -> StepResult {
+    StepResult { failed: false, dry_run: false }
+}
+
+pub fn failed_step() -> StepResult {
+    StepResult { failed: true, dry_run: false }
+}
+
+pub fn dry_step() -> StepResult {
+    StepResult { failed: false, dry_run: true }
+}
+
+/// Counts as a failure in the summary.
+pub fn StepResult.counts(r: StepResult) -> bool {
+    r.failed && !r.dry_run
+}
+
+fn run_config_command(command: str, options: RunOptions) -> RunOut needs { Io } fails { Fatal } {
+    if options.interactive {
+        run_shell(command)?
+    } else {
+        run_shell_no_stdin(command)?
+    }
+}
+
+pub fn install_component(name: str, command: str, options: RunOptions) -> StepResult needs { Io } fails { Fatal } {
+    if options.dry_run {
+        if options.report {
+            out("  ${color("[dry-run]", "yellow")} $name: $command\n")
+        }
+        return dry_step()
+    }
+    if options.verbose {
+        out("  ${color("[install]", "blue")} $name: $command\n")
+    }
+    let result = run_config_command(command, options)?
+    if result.code != 0 {
+        if options.verbose {
+            let stderr = js_trim(result.stderr)
+            if !stderr.is_empty() {
+                err("  ${color("[error]", "red")} $name: $stderr\n")
+            }
+        }
+        return failed_step()
+    }
+    if options.report {
+        out("    ${color("✓", "green")} installed\n")
+    }
+    ok_step()
+}
+
+pub fn uninstall_component(name: str, command: str, options: RunOptions) -> StepResult needs { Io } fails { Fatal } {
+    if options.dry_run {
+        if options.report {
+            out("  ${color("[dry-run]", "yellow")} $name: $command\n")
+        }
+        return dry_step()
+    }
+    if options.verbose {
+        out("  ${color("[uninstall]", "blue")} $name: $command\n")
+    }
+    let result = run_config_command(command, options)?
+    if result.code != 0 {
+        return failed_step()
+    }
+    if options.report {
+        out("    ${color("✓", "green")} uninstalled\n")
+    }
+    ok_step()
+}
+
+/// Runs a `postinstall` or `postlink` hook. Hooks always get stdin, whatever the mode.
+fn run_hook(component: str, kind: str, hook: str, options: RunOptions) -> StepResult needs { Io } fails { Fatal } {
+    if hook.is_empty() {
+        return ok_step()
+    }
+    if options.dry_run {
+        if options.report {
+            out("  ${color("[dry-run]", "yellow")} $component $kind: $hook\n")
+        }
+        return dry_step()
+    }
+    if options.verbose {
+        out("  ${color("[$kind]", "blue")} $component: $hook\n")
+    }
+    let result = run_shell(hook)?
+    if result.code != 0 {
+        if !result.stderr.is_empty() {
+            err("  ${color("[error]", "red")} $component: ${js_trim(result.stderr)}\n")
+        }
+        return failed_step()
+    }
+    if options.report {
+        out("    ${color("✓", "green")} $kind\n")
+    }
+    ok_step()
+}
+
+pub fn run_post_install(component: str, hook: str, options: RunOptions) -> StepResult needs { Io } fails { Fatal } {
+    run_hook(component, "postinstall", hook, options)?
+}
+
+pub fn run_post_link(component: str, hook: str, options: RunOptions) -> StepResult needs { Io } fails { Fatal } {
+    run_hook(component, "postlink", hook, options)?
+}
+
+/// `writeFileSync(to, readFileSync(from))`.
+fn copy_contents(from: str, to: str) needs { std.sys.Fs } fails { Fatal } {
+    let bytes = try { std.sys.Fs.read(from)? } catch {
+        e => fail fatal_io(e, "open", from)
+    }
+    try { write_file(to, bytes)? } catch {
+        e => fail fatal_io(e, "open", to)
+    }
+}
+
+/// Symlinks every link of a component, backing up whatever was in the way.
+pub fn create_links(component: str, links: [LinkEntry], repo_dir: str, options: RunOptions) -> Vec<StepResult> needs { Io } fails { Fatal } {
+    let results: Vec<StepResult> = []
+    for l in links {
+        let abs_src = path_join(repo_dir, l.src)
+        for target in l.targets {
+            let dest = expand_path(target)
+            if options.dry_run {
+                if options.report {
+                    out("  ${color("[dry-run]", "yellow")} would link ${l.src} → $dest\n")
+                }
+                results.push(dry_step())
+                continue
+            }
+            if !exists(abs_src) {
+                if options.verbose {
+                    out("  ${color("[warn]", "yellow")} $component: source not found: $abs_src\n")
+                }
+                results.push(failed_step())
+                continue
+            }
+            if exists(dest) {
+                if is_symlink(dest) {
+                    let existing = try { std.sys.Fs.read_link(dest)? } catch {
+                        e => fail fatal_io(e, "readlink", dest)
+                    }
+                    if existing == abs_src {
+                        if options.report {
+                            out("    ${color("✓", "green")} linked $dest\n")
+                        }
+                        results.push(ok_step())
+                        continue
+                    }
+                    try { std.sys.Fs.remove(dest)? } catch {
+                        e => fail fatal_io(e, "unlink", dest)
+                    }
+                } else if is_dir(dest) {
+                    let bak = "$dest.dot.bak"
+                    if options.verbose {
+                        out("  ${color("[backup]", "cyan")} $dest → $bak\n")
+                    }
+                    try { std.sys.Fs.rename(dest, bak)? } catch {
+                        e => fail Fatal { msg: io_message2(e, "rename", dest, bak) }
+                    }
+                } else {
+                    let bak = "$dest.dot.bak"
+                    copy_contents(dest, bak)?
+                    if options.verbose {
+                        out("  ${color("[backup]", "cyan")} $dest → $bak\n")
+                    }
+                    try { std.sys.Fs.remove(dest)? } catch {
+                        e => fail fatal_io(e, "unlink", dest)
+                    }
+                }
+            }
+            std.sys.Fs.make_dir_all(path_dirname(dest)) ?? ()
+            let linked = try {
+                std.sys.Fs.symlink(abs_src, dest)?
+                ""
+            } catch {
+                e => io_message2(e, "symlink", abs_src, dest)
+            }
+            if linked.is_empty() {
+                if options.report {
+                    out("    ${color("✓", "green")} linked $dest\n")
+                }
+                results.push(ok_step())
+            } else {
+                if options.verbose {
+                    err("  ${color("[error]", "red")} $component: failed to link $dest: $linked\n")
+                }
+                results.push(failed_step())
+            }
+        }
+    }
+    results
+}
+
+/// `statSync(path).isDirectory()`; a path that can't be stat'ed is not a directory.
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind == std.sys.FileKind.Dir
+    } catch {
+        _ => false
+    }
+}
+
+/// One macOS defaults domain and the file it is saved in.
+pub struct DefaultsResult {
+    pub domain: str,
+    pub step: StepResult,
+}
+
+pub fn export_defaults(defaults: [Kv], repo_dir: str, options: RunOptions) -> Vec<DefaultsResult> needs { Io } fails { Fatal } {
+    let results: Vec<DefaultsResult> = []
+    if defaults.is_empty() || !is_macos() {
+        return results
+    }
+    for d in defaults {
+        let abs_file = path_join(repo_dir, d.value)
+        if options.dry_run {
+            if options.verbose {
+                out("  ${color("[dry-run]", "yellow")} would export ${d.key} → ${d.value}\n")
+            }
+            results.push(DefaultsResult { domain: d.key.clone(), step: dry_step() })
+            continue
+        }
+        let args: Vec<str> = if d.value.ends_with(".xml") {
+            ["export", d.key.clone(), "-"]
+        } else {
+            ["read", d.key.clone()]
+        }
+        let saved = try {
+            let r = run("defaults", args, "", .None, .Null, .Capture, .Inherit)?
+            // Bun.write makes the folders it needs.
+            std.sys.Fs.make_dir_all(path_dirname(abs_file)) ?? ()
+            write_file(abs_file, r.stdout) ?? ()
+            ""
+        } catch {
+            Fatal { msg } => msg
+        }
+        if !saved.is_empty() {
+            if options.verbose {
+                err("  ${color("[error]", "red")} ${d.key}: $saved\n")
+            }
+            results.push(DefaultsResult { domain: d.key.clone(), step: failed_step() })
+            continue
+        }
+        if options.verbose {
+            out("  ${color("[export]", "green")} ${d.key} → ${d.value}\n")
+        }
+        if options.report {
+            out("  ${color("✓", "green")} exported ${d.key}\n")
+        }
+        results.push(DefaultsResult { domain: d.key.clone(), step: ok_step() })
+    }
+    results
+}
+
+pub fn import_defaults(defaults: [Kv], repo_dir: str, options: RunOptions) -> Vec<DefaultsResult> needs { Io } fails { Fatal } {
+    let results: Vec<DefaultsResult> = []
+    if defaults.is_empty() || !is_macos() {
+        return results
+    }
+    for d in defaults {
+        let abs_file = path_join(repo_dir, d.value)
+        if options.dry_run {
+            if options.verbose {
+                out("  ${color("[dry-run]", "yellow")} would import ${d.value} → ${d.key}\n")
+            }
+            results.push(DefaultsResult { domain: d.key.clone(), step: dry_step() })
+            continue
+        }
+        // The TypeScript version never reached its "file not found" branch (it tested a
+        // promise), so a missing file is reported by `defaults import` failing instead.
+        let args: Vec<str> = ["import", d.key.clone(), abs_file.clone()]
+        let r = try { run("defaults", args, "", .None, .Null, .Capture, .Inherit)? } catch {
+            Fatal { msg } => {
+                if options.verbose {
+                    err("  ${color("[error]", "red")} ${d.key}: $msg\n")
+                }
+                results.push(DefaultsResult { domain: d.key.clone(), step: failed_step() })
+                continue
+            }
+        }
+        if r.code != 0 {
+            if options.verbose {
+                out("  ${color("[error]", "red")} ${d.key}: defaults import failed (exit ${r.code})\n")
+            }
+            results.push(DefaultsResult { domain: d.key.clone(), step: failed_step() })
+            continue
+        }
+        if options.verbose {
+            out("  ${color("[import]", "green")} ${d.value} → ${d.key}\n")
+        }
+        if options.report {
+            out("  ${color("✓", "green")} imported ${d.key}\n")
+        }
+        results.push(DefaultsResult { domain: d.key.clone(), step: ok_step() })
+    }
+    results
+}

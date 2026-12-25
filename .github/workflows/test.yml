@@ -7,13 +7,14 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v1
-        with:
-          bun-version: 1.4.2
-      - run: bun install
-        
-      - run: bun test
-        
+      - uses: ./.github/actions/setup-blood
+      - run: blood check
+      - run: blood test
+      - run: make e2e

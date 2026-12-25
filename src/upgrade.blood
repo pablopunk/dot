@@ -1,0 +1,98 @@
+namespace dot
+
+/// The release asset for this build, like `dot-linux-x64` or `dot-windows-x64.exe`.
+pub fn asset_name() -> str {
+    let os = if is_macos() { "darwin" } else if is_windows() { "windows" } else { "linux" }
+    let arch = if std.os.host_cpu() == std.os.CpuArch.X86_64 { "x64" } else { "arm64" }
+    let ext = if is_windows() { ".exe" } else { "" }
+    "dot-$os-$arch$ext"
+}
+
+fn get(url: str) -> http.ClientResponse needs { http.Client } fails { Fatal } {
+    try {
+        let req = http.ClientRequest.get(url)
+            .with_header("Accept", "application/vnd.github.v3+json")?
+            .with_header("User-Agent", "dot")?
+            .with_max_response_bytes(512 * 1024 * 1024)
+            .with_timeout(http.ClientTimeout { total_ms: 0 })
+        http.execute_with_redirects(req, http.RedirectConfig {})?
+    } catch {
+        http.InvalidHeader.EmptyName | http.InvalidHeader.BadNameByte { .. } | http.InvalidHeader.BadValueByte { .. } | http.InvalidHeader.EmptyBearerToken => fail Fatal { msg: "invalid request header" },
+        e => fail Fatal { msg: e.describe() },
+    }
+}
+
+fn ok_status(s: u16) -> bool {
+    s >= 200 && s <= 299
+}
+
+/// Replaces this binary with the latest release. Returns the exit status.
+pub fn self_upgrade(current_path: str) -> u8 needs { Io, http.Client } fails { Fatal } {
+    let tag_prefix = color("[upgrade]", "blue")
+    out("$tag_prefix Checking for latest release...\n")
+    let resp = get("https://api.github.com/repos/pablopunk/dot/releases/latest")?
+    if !ok_status(resp.status) {
+        err("${color("[error]", "red")} Failed to fetch release: ${resp.status}\n")
+        return 1
+    }
+    let text = std.text.from_utf8_lossy(resp.body)
+    let release = try { std.json.Value.parse(text)? } catch {
+        _ => fail Fatal { msg: "Failed to parse JSON" }
+    }
+    let tag = match release.get_view("tag_name") {
+        .Some(t) => t.as_str() ?? "undefined",
+        .None => "undefined",
+    }
+    let current = version()
+    if tag == current {
+        out("${color("[upgrade]", "green")} Already up to date ($current)\n")
+        return 0
+    }
+    let want = asset_name()
+    let url: Option<str> = .None
+    if release.get_view("assets") is .Some(assets) {
+        for i in 0..assets.len() {
+            let .Some(a) = assets.at_view(i) else { continue }
+            let name = match a.get_view("name") { .Some(n) => n.as_str() ?? "", .None => "" }
+            if name == want {
+                url = match a.get_view("browser_download_url") { .Some(u) => u.as_str(), .None => .None }
+                break
+            }
+        }
+    } else {
+        fail Fatal { msg: "undefined is not an object (evaluating 'release.assets.find')" }
+    }
+    let .Some(download) = url else {
+        err("${color("[error]", "red")} No binary found for $want\n")
+        return 1
+    }
+
+    let tmp_path = "$current_path.new"
+    out("$tag_prefix Downloading $tag...\n")
+    let bin = get(download)?
+    if !ok_status(bin.status) {
+        err("${color("[error]", "red")} Download failed: ${bin.status}\n")
+        return 1
+    }
+    try { write_file(tmp_path, bin.body)? } catch {
+        e => fail fatal_io(e, "open", tmp_path)
+    }
+
+    if is_windows() {
+        let bat = "$current_path.upgrade.bat"
+        let script = "@echo off\r\ntimeout /t 1 /nobreak >nul\r\nmove /y \"$tmp_path\" \"$current_path\"\r\ndel \"%~f0\"\r\n"
+        try { write_file(bat, script)? } catch {
+            e => fail fatal_io(e, "open", bat)
+        }
+        let args: Vec<str> = ["/c", bat.clone()]
+        let _ = try { run("cmd", args, "", .None, .Null, .Null, .Null)? } catch { _ => RunOut { code: 1, stdout: "", stderr: "" } }
+    } else {
+        let chmod: Vec<str> = ["+x", tmp_path.clone()]
+        let _ = try { run("chmod", chmod, "", .None, .Null, .Capture, .Capture)? } catch { _ => RunOut { code: 1, stdout: "", stderr: "" } }
+        let mv: Vec<str> = [tmp_path.clone(), current_path.clone()]
+        let _ = try { run("mv", mv, "", .None, .Null, .Capture, .Capture)? } catch { _ => RunOut { code: 1, stdout: "", stderr: "" } }
+    }
+
+    out("${color("[upgrade]", "green")} Upgraded to $tag\n")
+    0
+}

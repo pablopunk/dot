@@ -1,0 +1,436 @@
+namespace dot
+
+priv const HELP: str = "
+  dot — manage your dotfiles
+
+  Usage:
+    dot                          Interactive checklist (default)
+    dot [flags...] [name...]     Bare names run full setup, like -i
+
+  Actions (combinable, repeatable):
+    -i, --install <name>         Run a component's full setup (fuzzy match)
+    -u, --uninstall <name>       Uninstall component
+    -l, --link <name>            Link files for component
+    --postinstall <name>         Run postinstall hooks
+    --postlink <name>            Run postlink hooks
+    -e, --defaults-export        Export macOS defaults
+    -I, --defaults-import        Import macOS defaults
+    --list                       List all components
+    --upgrade                    Self-upgrade binary
+
+  Modifiers:
+    --dry-run                    Preview only
+    -v, --verbose                Verbose output
+
+  Meta:
+    -h, --help                   Show this help
+    --version                    Show version
+
+  Examples:
+    dot omarchy neovim           Full setup for omarchy + neovim (fuzzy)
+    dot -i zsh -i nvim -v        Install zsh + nvim, verbose
+    dot -u zsh                   Uninstall zsh
+    dot -l git                   Link git files
+    dot --dry-run -i nvim        Preview nvim install
+
+"
+
+fn print_version() needs { std.sys.Stdio } {
+    let v = version()
+    let ver = if v.starts_with("v") { v.clone() } else { "v$v" }
+    out("dot $ver\n")
+}
+
+fn print_list(resolved: [Resolved]) needs { std.sys.Stdio } {
+    out("\n  Available components:\n\n")
+    for c in resolved {
+        let mgr = match c.available_manager {
+            .Some(m) => m.clone(),
+            .None => if c.has_defaults { "defaults" } else if c.has_links { "link-only" } else { "none" },
+        }
+        let mgr_color = match c.available_manager {
+            .Some(m) => if m == "any" { "yellow" } else { "green" },
+            .None => "red",
+        }
+        out("  ${color(pad_end(c.c.name, 20), "bold")} ${color("[$mgr]", mgr_color)}\n")
+    }
+    out("\n")
+}
+
+fn print_component_start(name: str) needs { std.sys.Stdio } {
+    out("\n  ${color(name, "bold")}\n")
+}
+
+fn warn_no_install_command(name: str) needs { std.sys.Stdio } {
+    out("  ${color("[warn]", "yellow")} $name: no install command available; continuing setup\n")
+}
+
+fn warn_missing(missing: [str]) needs { std.sys.Stdio } {
+    for m in missing {
+        out("  ${color("[warn]", "yellow")} component not found: $m\n")
+    }
+}
+
+/// `process.platform` as dot names it in `os = [...]`.
+fn detect_os() -> str {
+    if is_macos() {
+        "mac"
+    } else if is_windows() {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+fn find<T>(resolved: [Resolved], name: str) -> u64 {
+    for i in 0..resolved.len() {
+        if resolved[i].c.name == name {
+            return i
+        }
+    }
+    0
+}
+
+fn any_failed(results: [StepResult]) -> bool {
+    for r in results {
+        if r.counts() {
+            return true
+        }
+    }
+    false
+}
+
+/// Every component's defaults in one table; a domain listed twice keeps its first place and
+/// its last file, as `Object.fromEntries` does.
+fn all_defaults(resolved: [Resolved]) -> Vec<Kv> {
+    let all: Vec<Kv> = []
+    for r in resolved {
+        if !r.has_defaults {
+            continue
+        }
+        for d in r.c.defaults {
+            let replaced = false
+            for e in mut all {
+                if e.key == d.key {
+                    e.value = d.value.clone()
+                    replaced = true
+                }
+            }
+            if !replaced {
+                all.push(Kv { key: d.key.clone(), value: d.value.clone() })
+            }
+        }
+    }
+    let keys: Vec<str> = []
+    for e in all {
+        keys.push(e.key.clone())
+    }
+    let ordered: Vec<Kv> = []
+    for i in js_key_order(keys) {
+        ordered.push(Kv { key: all[i].key.clone(), value: all[i].value.clone() })
+    }
+    ordered
+}
+
+fn first_uninstall(c: Component) -> Option<str> {
+    let .Some(kv) = c.uninstall.get_view(0) else { return .None }
+    .Some(kv.value.clone())
+}
+
+fn interactive_mode(resolved: [Resolved], args: ParsedArgs, is_tty: bool, cwd: str, exe: str, os: str) -> u8 needs { Io, std.sys.Tty, std.sys.Random } fails { Fatal } {
+    let .Some(input) = open_terminal_input(is_tty) else {
+        err("${color("[error]", "red")} Interactive mode requires a terminal. Use --install, --link, or --dry-run flags for non-interactive use.\n")
+        return 1
+    }
+    let selected = run_interactive(resolved, input)
+    std.sys.Fs.close_quiet(move input)
+    if selected.is_empty() {
+        return 0
+    }
+
+    let action = args.interactive_action ?? ""
+    let options = RunOptions { dry_run: args.dry_run, verbose: args.verbose, interactive: true, report: true }
+    set_up_repo_sync(cwd, options, exe)?
+
+    for item in selected {
+        if item.unavailable {
+            continue
+        }
+        let comp = resolved[find<u64>(resolved, item.name)]
+        let full = action.is_empty() || action == "install"
+
+        if full {
+            if comp.install_command is .Some(cmd) {
+                let r = install_component(comp.c.name, cmd, options)?
+                if r.failed {
+                    err("  ${color("[error]", "red")} ${comp.c.name}: install failed\n")
+                }
+            } else {
+                warn_no_install_command(comp.c.name)
+            }
+        }
+        if full && comp.has_defaults && os == "mac" {
+            let _ = import_defaults(comp.c.defaults, cwd, options)?
+        }
+        if (full || action == "link") && comp.has_links {
+            let _ = link_component(comp.c.name, comp.c.link, cwd, options)?
+        }
+        if (full || action == "postinstall") && !comp.c.postinstall.is_empty() {
+            let _ = run_post_install(comp.c.name, comp.c.postinstall, options)?
+        }
+        if (full || action == "postlink") && !comp.c.postlink.is_empty() {
+            let _ = run_post_link(comp.c.name, comp.c.postlink, options)?
+        }
+        if action == "uninstall" {
+            if first_uninstall(comp.c) is .Some(cmd) {
+                let _ = uninstall_component(comp.c.name, cmd, options)?
+            }
+        }
+    }
+    0
+}
+
+fn direct_mode(resolved: [Resolved], args: ParsedArgs, is_tty: bool, cwd: str, exe: str, os: str) -> u8 needs { Io, std.sys.Random } fails { Fatal } {
+    let options = RunOptions { dry_run: args.dry_run, verbose: args.verbose, interactive: is_tty, report: true }
+    let names: Vec<str> = []
+    for r in resolved {
+        names.push(r.c.name.clone())
+    }
+
+    if args.list {
+        print_list(resolved)
+        return 0
+    }
+
+    let only_modifiers = args.install.is_empty() && args.uninstall.is_empty() && args.link.is_empty()
+        && args.postinstall.is_empty() && args.postlink.is_empty() && !args.export_defaults
+        && !args.import_defaults && !args.list
+    if only_modifiers {
+        err("${color("[error]", "red")} No actions specified. Use --help for usage.\n")
+        return 1
+    }
+
+    if !args.install.is_empty() || !args.link.is_empty() {
+        set_up_repo_sync(cwd, options, exe)?
+    }
+
+    let failures: Vec<str> = []
+
+    if !args.uninstall.is_empty() {
+        let m = resolve_component_names(args.uninstall, names)
+        warn_missing(m.missing)
+        for name in m.found {
+            print_component_start(name)
+            let comp = resolved[find<u64>(resolved, name)]
+            let .Some(cmd) = first_uninstall(comp.c) else {
+                out("  ${color("[skip]", "dim")} $name: no uninstall command\n")
+                continue
+            }
+            if uninstall_component(name, cmd, options)?.counts() {
+                failures.push(name.clone())
+            }
+        }
+    }
+
+    if !args.install.is_empty() {
+        let m = resolve_component_names(args.install, names)
+        warn_missing(m.missing)
+        for name in m.found {
+            print_component_start(name)
+            let comp = resolved[find<u64>(resolved, name)]
+            if comp.install_command is .Some(cmd) {
+                if install_component(name, cmd, options)?.counts() {
+                    failures.push(name.clone())
+                    continue
+                }
+            } else {
+                warn_no_install_command(name)
+            }
+            if comp.has_defaults && os == "mac" {
+                let results = import_defaults(comp.c.defaults, cwd, options)?
+                let bad = results.find_index { r => r.step.counts() }
+                if bad.is_some() {
+                    failures.push(name.clone())
+                    continue
+                }
+            }
+            if comp.has_links {
+                if any_failed(link_component(name, comp.c.link, cwd, options)?) {
+                    failures.push(name.clone())
+                    continue
+                }
+            }
+            if !comp.c.postinstall.is_empty() {
+                if run_post_install(name, comp.c.postinstall, options)?.counts() {
+                    failures.push(name.clone())
+                    continue
+                }
+            }
+            if !comp.c.postlink.is_empty() {
+                if run_post_link(name, comp.c.postlink, options)?.counts() {
+                    failures.push(name.clone())
+                }
+            }
+        }
+    }
+
+    if args.import_defaults {
+        for r in import_defaults(all_defaults(resolved), cwd, options)? {
+            if r.step.counts() {
+                failures.push(r.domain.clone())
+            }
+        }
+    }
+
+    if args.export_defaults {
+        for r in export_defaults(all_defaults(resolved), cwd, options)? {
+            if r.step.counts() {
+                failures.push(r.domain.clone())
+            }
+        }
+    }
+
+    if !args.link.is_empty() {
+        let m = resolve_component_names(args.link, names)
+        warn_missing(m.missing)
+        for name in m.found {
+            print_component_start(name)
+            let comp = resolved[find<u64>(resolved, name)]
+            if comp.has_links {
+                for r in link_component(name, comp.c.link, cwd, options)? {
+                    if r.counts() {
+                        failures.push(name.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    if !args.postinstall.is_empty() {
+        let m = resolve_component_names(args.postinstall, names)
+        warn_missing(m.missing)
+        for name in m.found {
+            print_component_start(name)
+            let comp = resolved[find<u64>(resolved, name)]
+            if !comp.c.postinstall.is_empty() {
+                if run_post_install(name, comp.c.postinstall, options)?.counts() {
+                    failures.push(name.clone())
+                }
+            }
+        }
+    }
+
+    if !args.postlink.is_empty() {
+        let m = resolve_component_names(args.postlink, names)
+        warn_missing(m.missing)
+        for name in m.found {
+            print_component_start(name)
+            let comp = resolved[find<u64>(resolved, name)]
+            if !comp.c.postlink.is_empty() {
+                if run_post_link(name, comp.c.postlink, options)?.counts() {
+                    failures.push(name.clone())
+                }
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        err("\n${color("  ${failures.len()} failure(s)", "red")}\n")
+        return 1
+    }
+
+    out("\n  ${color("✓", "green")} Done.\n")
+    0
+}
+
+fn exe_path() -> str needs { std.os.Libc } {
+    std.os.self_path() ?? "dot"
+}
+
+fn run_dot(argv: [str], exe: str) -> u8 needs { Io, std.sys.Tty, std.sys.Random } fails { Fatal } {
+    let cwd = try { std.sys.Fs.resolve(".")? } catch {
+        e => fail fatal_io(e, "uv_cwd", ".")
+    }
+
+    // Internal: how the git hooks dot installs call back into it.
+    for i in 0..argv.len() {
+        if argv[i] == "--git-hook" {
+            let hook: Option<str> = if i + 1 < argv.len() { .Some(argv[i + 1].clone()) } else { .None }
+            let rest: Vec<str> = []
+            let j = i + 2
+            while j < argv.len() {
+                rest.push(argv[j].clone())
+                j += 1
+            }
+            run_git_hook(hook, rest, cwd)
+            return 0
+        }
+    }
+
+    let args = try { parse_args(argv)? } catch {
+        CliError { msg } => fail Fatal { msg }
+    }
+
+    if args.mode == Mode.Meta {
+        if args.meta == Meta.Help {
+            out(HELP)
+        } else if args.meta == Meta.Version {
+            print_version()
+        }
+        return 0
+    }
+
+    let config = try { parse_config("dot.toml")? } catch {
+        Fatal { msg } => {
+            err("${color("[error]", "red")} $msg\n")
+            return 1
+        }
+    }
+
+    let os = detect_os()
+    let resolved = resolve_components(move config, os, cwd)?
+
+    if resolved.is_empty() {
+        out("${color("[warn]", "yellow")} No components found in config for this OS\n")
+        return 0
+    }
+
+    let is_tty = std.sys.Stdio.is_tty(0)
+
+    if args.mode == Mode.Interactive {
+        return interactive_mode(resolved, args, is_tty, cwd, exe, os)?
+    }
+    direct_mode(resolved, args, is_tty, cwd, exe, os)?
+}
+
+fn wants_upgrade(argv: [str]) -> bool {
+    for a in argv {
+        if a == "--git-hook" {
+            return false
+        }
+    }
+    let parsed = try { parse_args(argv)? } catch { _ => return false }
+    parsed.mode == Mode.Meta && parsed.meta == Meta.Upgrade
+}
+
+fn report_fatal(msg: str) -> u8 needs { std.sys.Stdio } {
+    err("Fatal: $msg\n")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let argv = std.os.args()
+        let exe = exe_path()
+        if wants_upgrade(argv) {
+            return provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                try { self_upgrade(exe)? } catch {
+                    Fatal { msg } => report_fatal(msg)
+                }
+            }
+        }
+        try { run_dot(argv, exe)? } catch {
+            Fatal { msg } => report_fatal(msg)
+        }
+    }
+}
