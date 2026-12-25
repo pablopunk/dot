@@ -7,7 +7,10 @@ on:
   workflow_call:
 
 # Blood links natively, so every target builds on a runner of its own platform.
-# Intel macOS is Blood's one cross target: it builds on Apple Silicon with --target.
+# Intel macOS (darwin-x64) is left out: Blood 0.0.23 can't compile any program for
+# x86_64-apple-darwin ("unsupported relocation with subtraction expression" in its std).
+# Add `{ name: darwin-x64, os: macos-15, flags: "--target x86_64-apple-darwin" }` back
+# once a Blood release fixes that.
 jobs:
   build:
     strategy:
@@ -17,7 +20,6 @@ jobs:
           - { name: linux-x64, os: ubuntu-latest }
           - { name: linux-arm64, os: ubuntu-24.04-arm }
           - { name: darwin-arm64, os: macos-15 }
-          - { name: darwin-x64, os: macos-15, flags: "--target x86_64-apple-darwin" }
           - { name: windows-x64, os: windows-latest, ext: ".exe" }
     runs-on: ${{ matrix.target.os }}
     steps:
@@ -30,7 +32,6 @@ jobs:
           VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'dev' }}
         run: scripts/build.sh "dist/dot-${{ matrix.target.name }}${{ matrix.target.ext }}" "$VERSION" --release --opt z ${{ matrix.target.flags }}
       - name: smoke test
-        if: matrix.target.name != 'darwin-x64'
         shell: bash
         run: |
           "dist/dot-${{ matrix.target.name }}${{ matrix.target.ext }}" --version
