@@ -3,7 +3,8 @@ import { parseConfig, resolveComponents } from "./config";
 import { resolveComponentNames } from "./fuzzy";
 import { runInteractive } from "./interactive";
 import { installComponent, uninstallComponent } from "./installer";
-import { createLinks } from "./linker";
+import { linkComponent } from "./submodules";
+import { setUpRepoSync, runGitHook } from "./git-hooks";
 import { runPostInstall, runPostLink } from "./hooks";
 import { exportDefaults, importDefaults } from "./defaults";
 import { selfUpgrade } from "./upgrade";
@@ -77,6 +78,13 @@ function warnNoInstallCommand(name: string): void {
 }
 
 export async function main(): Promise<void> {
+  // Internal: how the git hooks dot installs call back into it.
+  const hookFlag = process.argv.indexOf("--git-hook");
+  if (hookFlag !== -1) {
+    await runGitHook(process.argv[hookFlag + 1], process.argv.slice(hookFlag + 2));
+    return;
+  }
+
   // process.argv is [runtime, script, ...args]; parseArgs expects [program, ...args].
   const args = parseArgs(process.argv.slice(1));
 
@@ -129,6 +137,7 @@ export async function main(): Promise<void> {
 
     const action = args.interactiveAction;
     const options = { dryRun: args.dryRun, verbose: args.verbose, interactive: true, report: true };
+    await setUpRepoSync(process.cwd(), options);
 
     for (const item of selected) {
       if (item.unavailable) continue;
@@ -154,7 +163,7 @@ export async function main(): Promise<void> {
 
       if (!action || action === "install" || action === "link") {
         if (comp.hasLinks) {
-          createLinks(comp.name, comp.link, process.cwd(), options);
+          await linkComponent(comp.name, comp.link, process.cwd(), options);
         }
       }
 
@@ -207,6 +216,10 @@ export async function main(): Promise<void> {
       process.exit(1);
     }
 
+    if (args.install.length > 0 || args.link.length > 0) {
+      await setUpRepoSync(process.cwd(), options);
+    }
+
     const failures: string[] = [];
 
     if (args.uninstall.length > 0) {
@@ -253,7 +266,7 @@ export async function main(): Promise<void> {
           }
         }
         if (comp.hasLinks) {
-          const results = createLinks(name, comp.link, process.cwd(), options);
+          const results = await linkComponent(name, comp.link, process.cwd(), options);
           if (results.some((result) => result.failed && !result.dryRun)) {
             failures.push(name);
             continue;
@@ -308,7 +321,7 @@ export async function main(): Promise<void> {
         printComponentStart(name);
         const comp = resolved.find((c: { name: string }) => c.name === name)!;
         if (comp.hasLinks) {
-          const results = createLinks(name, comp.link, process.cwd(), options);
+          const results = await linkComponent(name, comp.link, process.cwd(), options);
           for (const r of results) {
             if (r.failed && !r.dryRun) failures.push(name);
           }

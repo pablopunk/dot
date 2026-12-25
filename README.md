@@ -111,6 +111,26 @@ check = "test -d /Applications/Zed.app"   # shell command, exit 0 = installed
 
 Dot also auto-detects when all symlinks are already in place, so no `check` is needed for link-only components.
 
+### Repos inside your dotfiles
+
+Clone a theme, plugin or any other repo into your dotfiles and dot keeps it in sync across machines as a git submodule. You never run a submodule command:
+
+```toml
+[neovim]
+link."config/nvim" = "~/.config/nvim"          # a repo
+
+[omarchy]
+link."config/omarchy/themes" = "~/.config/omarchy/themes"   # a folder of repos
+```
+
+- **Commit**: new repos are saved with their URL, deleted ones are forgotten.
+- **Pull**: repos added on another machine are cloned, updated ones move to the new commit, and removed ones are put away in `.git/removed-submodules`.
+- **`dot -l` / `dot -i`**: missing repos are cloned before linking. Ones already there are never touched, so your local work is safe.
+
+Dot does this with git hooks, which it installs in your dotfiles repo the first time you link or install. It never replaces hooks of your own.
+
+A repo needs an `origin` remote to be saved, and commits you make in it must be pushed for other machines to get them. If a pull would move a repo off commits you haven't pushed, dot leaves it where it is and tells you.
+
 ### macOS defaults
 
 ```toml
