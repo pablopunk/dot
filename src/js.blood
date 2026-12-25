@@ -1,0 +1,227 @@
+namespace dot
+
+// Helpers that reproduce the JavaScript string semantics the TypeScript version relied on,
+// so names, padding and ordering come out exactly as before.
+
+/// The UTF-16 code units of `s`, which is what JavaScript indexes and measures.
+pub fn utf16(s: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for ch in s.chars() {
+        let c: u32 = ch
+        if c > 0xFFFF {
+            let v = c - 0x10000
+            out.push(0xD800 + (v >> 10))
+            out.push(0xDC00 + (v & 0x3FF))
+        } else {
+            out.push(c)
+        }
+    }
+    out
+}
+
+/// `s.length` in JavaScript.
+pub fn js_len(s: str) -> u64 {
+    utf16(s).len()
+}
+
+/// `String.prototype.padEnd(n)` with spaces.
+pub fn pad_end(s: str, n: u64) -> str {
+    let r = s.clone()
+    let l = js_len(s)
+    while l < n {
+        r.push(" ")
+        l += 1
+    }
+    r
+}
+
+/// `String.prototype.toLowerCase()`.
+pub fn js_lower(s: str) -> str {
+    s.lower()
+}
+
+/// `haystack.indexOf(needle, from)` over UTF-16 units; `-1` when absent.
+pub fn index_of(hay: [u32], needle: [u32], from: u64) -> i64 {
+    let n = needle.len()
+    let h = hay.len()
+    if n == 0 {
+        return std.num.min(from, h).to_i64()
+    }
+    if n > h {
+        return -1
+    }
+    let i = from
+    while i + n <= h {
+        let ok = true
+        let j: u64 = 0
+        while j < n {
+            if hay[i + j] != needle[j] {
+                ok = false
+                break
+            }
+            j += 1
+        }
+        if ok {
+            return i.to_i64()
+        }
+        i += 1
+    }
+    -1
+}
+
+/// `a === b` for UTF-16 unit arrays.
+pub fn units_eq(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `c` is whitespace for `String.prototype.trim`.
+fn is_js_space(c: u32) -> bool {
+    c == 0x09 || c == 0x0A || c == 0x0B || c == 0x0C || c == 0x0D || c == 0x20 || c == 0xA0
+        || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
+        || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// `String.prototype.trim()`.
+pub fn js_trim(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    let at: u64 = 0
+    let seen = false
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        let w = d.len
+        if !is_js_space(c) {
+            if !seen {
+                start = at
+                seen = true
+            }
+            end = at + w
+        }
+        at += w
+    }
+    if !seen {
+        return ""
+    }
+    s[start..end].clone()
+}
+
+/// Whether `key` is an array index, which JavaScript objects list before other keys.
+pub fn is_array_index(key: str) -> bool {
+    if key.is_empty() || key.len() > 10 {
+        return false
+    }
+    if key.len() > 1 && key.byte(0) == '0' {
+        return false
+    }
+    let n: u64 = 0
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+        n = n * 10 + (b - '0').to_u64()
+    }
+    n < 4294967295
+}
+
+/// The value of an array-index key.
+fn index_value(key: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..key.len() {
+        n = n * 10 + (key.byte(i) - '0').to_u64()
+    }
+    n
+}
+
+/// The order `Object.keys` lists `keys` in, given in insertion order: array indices first,
+/// ascending, then the rest as inserted. Returns positions into `keys`.
+pub fn js_key_order(keys: [str]) -> Vec<u64> {
+    let idx: Vec<u64> = []
+    let rest: Vec<u64> = []
+    for i in 0..keys.len() {
+        if is_array_index(keys[i]) {
+            idx.push(i)
+        } else {
+            rest.push(i)
+        }
+    }
+    // Insertion sort keeps it simple: configs have a handful of numeric keys at most.
+    let i: u64 = 1
+    while i < idx.len() {
+        let j = i
+        while j > 0 && index_value(keys[idx[j - 1]]) > index_value(keys[idx[j]]) {
+            let t = idx[j - 1]
+            idx[j - 1] = idx[j]
+            idx[j] = t
+            j -= 1
+        }
+        i += 1
+    }
+    for r in rest {
+        idx.push(r)
+    }
+    idx
+}
+
+/// Turns a JavaScript number into text the way `String(n)` does, for the values a config holds.
+pub fn js_number(v: f64) -> str {
+    if v != v {
+        return "NaN"
+    }
+    if v == 1.0 / 0.0 {
+        return "Infinity"
+    }
+    if v == -1.0 / 0.0 {
+        return "-Infinity"
+    }
+    let a = if v < 0.0 { -v } else { v }
+    if a < 1e21 && v == v.to_i64().to_f64() {
+        return "${v.to_i64()}"
+    }
+    std.text.show(v)
+}
+
+test "utf16 measures like JavaScript" {
+    assert js_len("abc") == 3
+    assert js_len("\u{2713}") == 1
+    assert js_len("\u{1F600}") == 2
+    assert pad_end("ab", 4) == "ab  "
+    assert pad_end("abcdef", 4) == "abcdef"
+}
+
+test "trim matches String.prototype.trim" {
+    assert js_trim("  hi \n") == "hi"
+    assert js_trim("\t\r\n ") == ""
+    assert js_trim("a b") == "a b"
+    assert js_trim("\u{3000}x\u{a0}") == "x"
+}
+
+test "index_of follows indexOf" {
+    let h = utf16("neovim")
+    assert index_of(h, utf16("vim"), 0) == 3
+    assert index_of(h, utf16("x"), 0) == -1
+    assert index_of(h, utf16("n"), 1) == -1
+    assert index_of(h, utf16(""), 2) == 2
+}
+
+test "object key order puts array indices first" {
+    let keys: Vec<str> = ["b", "10", "a", "2", "01"]
+    let order = js_key_order(keys)
+    assert order.len() == 5
+    assert order[0] == 3 && order[1] == 1 && order[2] == 0 && order[3] == 2 && order[4] == 4
+    assert is_array_index("0") && !is_array_index("01") && !is_array_index("4294967295")
+}
+
+test "numbers print like String(n)" {
+    assert js_number(5.0) == "5"
+    assert js_number(-3.0) == "-3"
+}

@@ -1,0 +1,398 @@
+namespace dot
+
+/// A key and its text, in the order the config listed them.
+pub struct Kv {
+    pub key: str,
+    pub value: str,
+}
+
+pub struct LinkEntry {
+    pub src: str,
+    pub targets: Vec<str>,
+}
+
+pub struct Component {
+    pub name: str,
+    pub install: Vec<Kv>,
+    pub uninstall: Vec<Kv>,
+    pub link: Vec<LinkEntry>,
+    /// Empty when unset: an empty hook did nothing in the TypeScript version either.
+    pub postinstall: str,
+    pub postlink: str,
+    pub defaults: Vec<Kv>,
+    pub os: Option<Vec<str>>,
+    pub check: str,
+}
+
+pub struct Resolved {
+    pub c: Component,
+    pub available_manager: Option<str>,
+    pub install_command: Option<str>,
+    pub has_defaults: bool,
+    pub has_links: bool,
+    pub has_install: bool,
+    pub all_links_done: bool,
+    pub is_installed: bool,
+}
+
+/// `String(value)` for a TOML value, as the TypeScript version coerced config values.
+pub fn js_string(v: toml.Value) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        .Int(n) => "$n",
+        .Float(f) => js_number(f),
+        .Bool(b) => if b { "true" } else { "false" },
+        .DateTime { raw, .. } => raw.clone(),
+        .Array(items) => {
+            let parts: Vec<str> = []
+            for it in items {
+                parts.push(js_string(it))
+            }
+            std.text.join(parts, ",")
+        }
+        .Table(_) => "[object Object]",
+    }
+}
+
+fn is_table(v: toml.Value) -> bool {
+    v is .Table(_)
+}
+
+/// A table's entries in `Object.entries` order.
+fn ordered_entries(entries: [toml.Entry]) -> Vec<u64> {
+    let keys: Vec<str> = []
+    for e in entries {
+        keys.push(e.key.clone())
+    }
+    js_key_order(keys)
+}
+
+/// The `key → String(value)` pairs of a sub-table, like `install.*`.
+fn string_pairs(v: toml.Value) -> Vec<Kv> {
+    let out: Vec<Kv> = []
+    if v is .Table(entries) {
+        for i in ordered_entries(entries) {
+            out.push(Kv { key: entries[i].key.clone(), value: js_string(entries[i].value) })
+        }
+    }
+    out
+}
+
+/// Undoes `\$` escapes that older configs used. The same regex replace as `config.ts`:
+/// `/(^|[^\\])((?:\\\\)*)\\\$/g`, so an odd run of backslashes before `$` loses one.
+pub fn normalize_legacy_dollar_escapes(raw: str) -> str {
+    let n = raw.len()
+    let out = ""
+    let emitted: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        // Alternatives in order: `^` (only at 0), then one non-backslash character.
+        let matched = false
+        let end: u64 = 0
+        let keep_to: u64 = 0
+        if i == 0 {
+            let r = dollar_run(raw, 0)
+            if r.0 {
+                matched = true
+                end = r.1
+                keep_to = r.1 - 2
+            }
+        }
+        if !matched && raw.byte(i) != '\\' {
+            let r = dollar_run(raw, i + 1)
+            if r.0 {
+                matched = true
+                end = r.1
+                keep_to = r.1 - 2
+            }
+        }
+        if matched {
+            // Everything up to the last backslash, then the `$`.
+            out.push(raw[emitted..keep_to])
+            out.push("$$")
+            emitted = end
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    out.push(raw[emitted..n])
+    out
+}
+
+/// Whether `((?:\\\\)*)\\\$` matches at `at`, and where it ends.
+fn dollar_run(s: str, at: u64) -> (bool, u64) {
+    let j = at
+    while j < s.len() && s.byte(j) == '\\' {
+        j += 1
+    }
+    let run = j - at
+    if run % 2 == 1 && j < s.len() && s.byte(j) == '$' {
+        (true, j + 1)
+    } else {
+        (false, 0)
+    }
+}
+
+fn toml_error_message(e: toml.Error) -> str {
+    "${e.msg} at line ${e.line}, column ${e.col}"
+}
+
+/// Reads and parses `path`. Fails with the message dot prints as `[error] ...`.
+pub fn parse_config(path: str) -> Vec<Component> needs { std.sys.Fs } fails { Fatal } {
+    let exists = try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind != std.sys.FileKind.Dir
+    } catch {
+        _ => false
+    }
+    if !exists {
+        fail Fatal { msg: "Config file not found: $path" }
+    }
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Fatal { msg: "Invalid TOML in $path: ${io_code(kind)}" },
+        std.Malformed { .. } => fail Fatal { msg: "Invalid TOML in $path: invalid UTF-8" },
+    }
+    let doc = try { toml.parse_with(raw, .V1_1)? } catch {
+        toml.Error { line, col, offset, msg } => {
+            let compatible = normalize_legacy_dollar_escapes(raw)
+            if compatible == raw {
+                fail Fatal { msg: "Invalid TOML in $path: ${toml_error_message(toml.Error { line, col, offset, msg })}" }
+            }
+            try { toml.parse_with(compatible, .V1_1)? } catch {
+                e => fail Fatal { msg: "Invalid TOML in $path: ${toml_error_message(e)}" }
+            }
+        }
+    }
+    components_of(doc)
+}
+
+/// The components a parsed config declares, in `Object.entries` order.
+pub fn components_of(doc: toml.Value) -> Vec<Component> {
+    let out: Vec<Component> = []
+    let .Table(top) = doc else { return out }
+    for ti in ordered_entries(top) {
+        let section = top[ti].value
+        let .Table(fields) = section else { continue }
+        let c = Component {
+            name: top[ti].key.clone(),
+            install: [],
+            uninstall: [],
+            link: [],
+            postinstall: "",
+            postlink: "",
+            defaults: [],
+            os: .None,
+            check: "",
+        }
+        for fi in ordered_entries(fields) {
+            let key = fields[fi].key
+            let value = fields[fi].value
+            if key == "os" {
+                if value is .Array(items) {
+                    let list: Vec<str> = []
+                    for it in items {
+                        list.push(js_string(it))
+                    }
+                    c.os = .Some(list)
+                }
+            } else if key == "postinstall" {
+                c.postinstall = js_string(value)
+            } else if key == "postlink" {
+                c.postlink = js_string(value)
+            } else if key == "check" {
+                c.check = js_string(value)
+            } else if key == "install" && is_table(value) {
+                c.install = string_pairs(value)
+            } else if key == "uninstall" && is_table(value) {
+                c.uninstall = string_pairs(value)
+            } else if key == "link" && is_table(value) {
+                if value is .Table(links) {
+                    for li in ordered_entries(links) {
+                        let targets: Vec<str> = []
+                        if links[li].value is .Array(items) {
+                            for it in items {
+                                targets.push(js_string(it))
+                            }
+                        } else {
+                            targets.push(js_string(links[li].value))
+                        }
+                        c.link.push(LinkEntry { src: links[li].key.clone(), targets })
+                    }
+                }
+            } else if key == "defaults" && is_table(value) {
+                c.defaults = string_pairs(value)
+            }
+        }
+        if !c.install.is_empty() || !c.uninstall.is_empty() || !c.link.is_empty()
+            || !c.defaults.is_empty() || !c.postinstall.is_empty() || !c.postlink.is_empty() {
+            out.push(move c)
+        }
+    }
+    out
+}
+
+/// `existsSync`: follows symlinks, so a dangling link doesn't exist.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        true
+    } catch {
+        _ => false
+    }
+}
+
+/// `writeFileSync(path, bytes)`: writes through symlinks, keeps an existing file's mode and
+/// creates a new one as 0666 less the umask.
+pub fn write_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// Whether `path` itself is a symlink (`lstat`).
+pub fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.lstat(path)?.kind == std.sys.FileKind.Symlink
+    } catch {
+        _ => false
+    }
+}
+
+/// `readlinkSync(path) === target`.
+pub fn link_points_to(path: str, target: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.read_link(path)? == target
+    } catch {
+        _ => false
+    }
+}
+
+/// `~` and `~/...` relative to `$HOME`.
+pub fn expand_path(p: str) -> str needs { std.sys.Env } {
+    let .Some(home) = std.sys.Env.var("HOME") else { return p.clone() }
+    if home.is_empty() {
+        return p.clone()
+    }
+    if p == "~" {
+        return home
+    }
+    if p.starts_with("~/") {
+        let r = home.clone()
+        r.push(p[1..p.len()])
+        return r
+    }
+    p.clone()
+}
+
+/// Whether every link of the component is already a symlink to its source.
+pub fn all_links_correct(links: [LinkEntry], repo_dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    if links.is_empty() {
+        return false
+    }
+    for l in links {
+        let abs_src = path_join(repo_dir, l.src)
+        if !exists(abs_src) {
+            return false
+        }
+        for t in l.targets {
+            let dest = expand_path(t)
+            if !exists(dest) || !is_symlink(dest) || !link_points_to(dest, abs_src) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// `check`: a binary on PATH, or with a space, a shell command that exits 0.
+pub fn is_check_installed(check: str) -> bool needs { Io } fails { Fatal } {
+    if check.contains(" ") {
+        return check_command(check)?
+    }
+    which(check).is_some()
+}
+
+/// Keeps the components for `os` and works out how each would be installed.
+pub fn resolve_components(move components: Vec<Component>, os: str, cwd: str) -> Vec<Resolved> needs { Io } fails { Fatal } {
+    let out: Vec<Resolved> = []
+    for c in move components {
+        let keep = match c.os {
+            .None => true,
+            .Some(list) => list.is_empty() || list.contains(os),
+        }
+        if !keep {
+            continue
+        }
+        let manager: Option<str> = .None
+        let command: Option<str> = .None
+        for kv in c.install {
+            if kv.key == "any" {
+                continue
+            }
+            if which(kv.key).is_some() {
+                manager = .Some(kv.key.clone())
+                command = .Some(kv.value.clone())
+                break
+            }
+        }
+        if manager.is_none() {
+            for kv in c.install {
+                if kv.key == "any" && !kv.value.is_empty() {
+                    manager = .Some("any")
+                    command = .Some(kv.value.clone())
+                    break
+                }
+            }
+        }
+        let has_defaults = !c.defaults.is_empty()
+        let has_links = !c.link.is_empty()
+        let has_install = !c.install.is_empty()
+        let all_links_done = all_links_correct(c.link, cwd)
+        let is_installed = if c.check.is_empty() { false } else { is_check_installed(c.check)? }
+        out.push(Resolved {
+            c: move c,
+            available_manager: manager,
+            install_command: command,
+            has_defaults,
+            has_links,
+            has_install,
+            all_links_done,
+            is_installed,
+        })
+    }
+    out
+}
+
+test "legacy dollar escapes lose one backslash" {
+    assert normalize_legacy_dollar_escapes("a = \"\\$$HOME\"") == "a = \"$$HOME\""
+    assert normalize_legacy_dollar_escapes("\\$$x") == "$$x"
+    assert normalize_legacy_dollar_escapes("x\\\\\\$$y") == "x\\\\$$y"
+    assert normalize_legacy_dollar_escapes("x\\\\$$y") == "x\\\\$$y"
+    // Matches can't overlap: the second `\$` has no prefix character left.
+    assert normalize_legacy_dollar_escapes("x\\$$\\$$") == "x$$\\$$"
+    assert normalize_legacy_dollar_escapes("plain") == "plain"
+}
+
+test "components keep config order and coerce values" {
+    let doc = toml.parse("[zsh]\ninstall.brew = \"brew install zsh\"\ninstall.any = 1\nlink.\"zsh/.zshrc\" = \"~/.zshrc\"\nlink.\"a\" = [\"~/.a\", \"~/.b\"]\nos = [\"mac\", \"linux\"]\ncheck = \"zsh\"\n\n[empty]\nos = [\"mac\"]\n\n[hook]\npostinstall = true\n")?
+    let cs = components_of(doc)
+    assert cs.len() == 2
+    assert cs[0].name == "zsh"
+    assert cs[0].install.len() == 2 && cs[0].install[1].value == "1"
+    assert cs[0].link[1].targets.len() == 2 && cs[0].link[0].targets[0] == "~/.zshrc"
+    assert cs[0].check == "zsh"
+    assert cs[1].name == "hook" && cs[1].postinstall == "true"
+}
+
+test "array-index component names come first" {
+    let doc = toml.parse("[b]\npostlink = \"x\"\n[\"2\"]\npostlink = \"y\"\n[a]\npostlink = \"z\"\n")?
+    let cs = components_of(doc)
+    assert cs[0].name == "2" && cs[1].name == "b" && cs[2].name == "a"
+}
+
+test "String() of arrays joins with commas" {
+    let doc = toml.parse("x = [1, [\"a\", true], 2.5]\n")?
+    let v = doc.get("x") ?? toml.Value.Bool { v: false }
+    assert js_string(v) == "1,a,true,2.5"
+}

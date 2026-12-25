@@ -1,0 +1,338 @@
+namespace dot
+
+// Node's `path.posix`, ported line by line so joined and relative paths match the
+// TypeScript version byte for byte (trailing slashes, `..` handling and all).
+
+fn normalize_string(path: str, allow_above_root: bool) -> str {
+    let res = ""
+    let last_segment_length: i64 = 0
+    let last_slash: i64 = -1
+    let dots: i64 = 0
+    let code: u8 = 0
+    let n = path.len().to_i64()
+    let i: i64 = 0
+    while i <= n {
+        if i < n {
+            code = path.byte(i.to_u64())
+        } else if code == '/' {
+            break
+        } else {
+            code = '/'
+        }
+        if code == '/' {
+            if last_slash == i - 1 || dots == 1 {
+                // nothing
+            } else if dots == 2 {
+                let rl = res.len()
+                if rl < 2 || last_segment_length != 2 || res.byte(rl - 1) != '.' || res.byte(rl - 2) != '.' {
+                    if rl > 2 {
+                        let li = last_index_of_slash(res)
+                        if li == -1 {
+                            res = ""
+                            last_segment_length = 0
+                        } else {
+                            res = res[0..li.to_u64()].clone()
+                            last_segment_length = res.len().to_i64() - 1 - last_index_of_slash(res)
+                        }
+                        last_slash = i
+                        dots = 0
+                        i += 1
+                        continue
+                    } else if rl != 0 {
+                        res = ""
+                        last_segment_length = 0
+                        last_slash = i
+                        dots = 0
+                        i += 1
+                        continue
+                    }
+                }
+                if allow_above_root {
+                    if res.len() > 0 {
+                        res.push("/..")
+                    } else {
+                        res.push("..")
+                    }
+                    last_segment_length = 2
+                }
+            } else {
+                let seg = path[(last_slash + 1).to_u64()..i.to_u64()]
+                if res.len() > 0 {
+                    res.push("/")
+                    res.push(seg)
+                } else {
+                    res = seg.clone()
+                }
+                last_segment_length = i - last_slash - 1
+            }
+            last_slash = i
+            dots = 0
+        } else if code == '.' && dots != -1 {
+            dots += 1
+        } else {
+            dots = -1
+        }
+        i += 1
+    }
+    res
+}
+
+fn last_index_of_slash(s: str) -> i64 {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == '/' {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+
+/// `path.normalize`.
+pub fn path_normalize(path: str) -> str {
+    if path.is_empty() {
+        return "."
+    }
+    let is_absolute = path.byte(0) == '/'
+    let trailing = path.byte(path.len() - 1) == '/'
+    let p = normalize_string(path, !is_absolute)
+    if p.is_empty() {
+        if is_absolute {
+            return "/"
+        }
+        return if trailing { "./" } else { "." }
+    }
+    if trailing {
+        p.push("/")
+    }
+    if is_absolute {
+        "/$p"
+    } else {
+        p
+    }
+}
+
+/// `path.join(a, b)`.
+pub fn path_join(a: str, b: str) -> str {
+    let joined = ""
+    let any = false
+    if !a.is_empty() {
+        joined = a.clone()
+        any = true
+    }
+    if !b.is_empty() {
+        if any {
+            joined.push("/")
+            joined.push(b)
+        } else {
+            joined = b.clone()
+            any = true
+        }
+    }
+    if !any {
+        return "."
+    }
+    path_normalize(joined)
+}
+
+/// `path.join(a, b, c)`.
+pub fn path_join3(a: str, b: str, c: str) -> str {
+    let joined = ""
+    let any = false
+    let parts: Vec<str> = [a.clone(), b.clone(), c.clone()]
+    for p in parts {
+        if !p.is_empty() {
+            if any {
+                joined.push("/")
+                joined.push(p)
+            } else {
+                joined = p.clone()
+                any = true
+            }
+        }
+    }
+    if !any {
+        return "."
+    }
+    path_normalize(joined)
+}
+
+/// `path.resolve(...parts)`, with `cwd` standing for `process.cwd()`.
+pub fn path_resolve(cwd: str, parts: [str]) -> str {
+    let resolved = ""
+    let absolute = false
+    let i = parts.len().to_i64() - 1
+    while i >= -1 && !absolute {
+        let p = if i >= 0 { parts[i.to_u64()].clone() } else { cwd.clone() }
+        i -= 1
+        if p.is_empty() {
+            continue
+        }
+        let next = p.clone()
+        next.push("/")
+        next.push(resolved)
+        resolved = next
+        absolute = p.byte(0) == '/'
+    }
+    let r = normalize_string(resolved, !absolute)
+    if absolute {
+        return "/$r"
+    }
+    if r.len() > 0 { r } else { "." }
+}
+
+/// `path.relative(from, to)`, with `cwd` standing for `process.cwd()`.
+pub fn path_relative(cwd: str, from_in: str, to_in: str) -> str {
+    if from_in == to_in {
+        return ""
+    }
+    let from = path_resolve(cwd, [from_in.clone()])
+    let to = path_resolve(cwd, [to_in.clone()])
+    if from == to {
+        return ""
+    }
+    let from_start: u64 = 1
+    let from_end = from.len()
+    let from_len = from_end - from_start
+    let to_start: u64 = 1
+    let to_len = to.len() - to_start
+    let length = if from_len < to_len { from_len } else { to_len }
+    let last_common_sep: i64 = -1
+    let i: u64 = 0
+    while i < length {
+        let fc = from.byte(from_start + i)
+        if fc != to.byte(to_start + i) {
+            break
+        } else if fc == '/' {
+            last_common_sep = i.to_i64()
+        }
+        i += 1
+    }
+    if i == length {
+        if to_len > length {
+            if to.byte(to_start + i) == '/' {
+                return to[(to_start + i + 1)..to.len()].clone()
+            }
+            if i == 0 {
+                return to[(to_start + i)..to.len()].clone()
+            }
+        } else if from_len > length {
+            if from.byte(from_start + i) == '/' {
+                last_common_sep = i.to_i64()
+            } else if i == 0 {
+                last_common_sep = 0
+            }
+        }
+    }
+    let out = ""
+    let j = (from_start.to_i64() + last_common_sep + 1).to_u64()
+    while j <= from_end {
+        if j == from_end || from.byte(j) == '/' {
+            if out.is_empty() {
+                out.push("..")
+            } else {
+                out.push("/..")
+            }
+        }
+        j += 1
+    }
+    let tail_from = (to_start.to_i64() + last_common_sep).to_u64()
+    out.push(to[tail_from..to.len()])
+    out
+}
+
+/// `path.dirname`.
+pub fn path_dirname(path: str) -> str {
+    if path.is_empty() {
+        return "."
+    }
+    let has_root = path.byte(0) == '/'
+    let end: i64 = -1
+    let matched_slash = true
+    let i = path.len().to_i64() - 1
+    while i >= 1 {
+        if path.byte(i.to_u64()) == '/' {
+            if !matched_slash {
+                end = i
+                break
+            }
+        } else {
+            matched_slash = false
+        }
+        i -= 1
+    }
+    if end == -1 {
+        return if has_root { "/" } else { "." }
+    }
+    if has_root && end == 1 {
+        return "//"
+    }
+    path[0..end.to_u64()].clone()
+}
+
+/// `path.basename`.
+pub fn path_basename(path: str) -> str {
+    let start: u64 = 0
+    let end: i64 = -1
+    let matched_slash = true
+    let i = path.len().to_i64() - 1
+    while i >= 0 {
+        if path.byte(i.to_u64()) == '/' {
+            if !matched_slash {
+                start = (i + 1).to_u64()
+                break
+            }
+        } else if end == -1 {
+            matched_slash = false
+            end = i + 1
+        }
+        i -= 1
+    }
+    if end == -1 {
+        return ""
+    }
+    path[start..end.to_u64()].clone()
+}
+
+test "normalize follows node" {
+    assert path_normalize("a/./b/../c/") == "a/c/"
+    assert path_normalize("./") == "./"
+    assert path_normalize("") == "."
+    assert path_normalize("/../a") == "/a"
+    assert path_normalize("../a/..") == ".."
+    assert path_normalize("a//b") == "a/b"
+    assert path_normalize("config/nvim/") == "config/nvim/"
+}
+
+test "join follows node" {
+    assert path_join("/repo", "zsh/.zshrc") == "/repo/zsh/.zshrc"
+    assert path_join("/repo", "./a/") == "/repo/a/"
+    assert path_join("/repo", "") == "/repo"
+    assert path_join("", "") == "."
+    assert path_join("", "a") == "a"
+    assert path_join3("/r", "", "x") == "/r/x"
+}
+
+test "relative follows node" {
+    assert path_relative("/", "/a/b", "/a/b") == ""
+    assert path_relative("/", "/a/b", "/a/b/c") == "c"
+    assert path_relative("/", "/a/b", "/a") == ".."
+    assert path_relative("/", "/a/b/c", "/a/d") == "../../d"
+    assert path_relative("/", "/", "/x") == "x"
+    assert path_relative("/", "/x", "/") == ".."
+}
+
+test "resolve follows node" {
+    assert path_resolve("/cwd", ["/root", ".git/hooks"]) == "/root/.git/hooks"
+    assert path_resolve("/cwd", ["/root", "/abs/hooks"]) == "/abs/hooks"
+    assert path_resolve("/cwd", ["rel"]) == "/cwd/rel"
+}
+
+test "dirname and basename follow node" {
+    assert path_dirname("/a/b/") == "/a"
+    assert path_dirname("a") == "."
+    assert path_dirname("/a") == "/"
+    assert path_basename("/a/b/") == "b"
+    assert path_basename("x") == "x"
+    assert path_basename("/") == ""
+}

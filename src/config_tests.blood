@@ -1,0 +1,119 @@
+namespace dot
+
+// The TypeScript build's config suite, case for case.
+
+fn config_of(text: str) -> Vec<Component> {
+    let doc = try { toml.parse_with(text, .V1_1)? } catch { _ => toml.Value.Table { entries: [] } }
+    components_of(doc)
+}
+
+fn kv_text(kvs: [Kv]) -> str {
+    let parts: Vec<str> = []
+    for kv in kvs {
+        parts.push("${kv.key}=${kv.value}")
+    }
+    std.text.join(parts, ";")
+}
+
+fn first_of(text: str) -> Component {
+    let cs = config_of(text)
+    assert cs.len() >= 1
+    cs[0].clone()
+}
+
+test "parseConfig: fields" {
+    let zsh = first_of("[zsh]\ninstall.brew = \"brew install zsh\"\ninstall.apt = \"sudo apt install zsh\"\n")
+    assert zsh.name == "zsh" && kv_text(zsh.install) == "brew=brew install zsh;apt=sudo apt install zsh"
+    assert kv_text(first_of("[zsh]\nuninstall.brew = \"brew uninstall zsh\"\n").uninstall) == "brew=brew uninstall zsh"
+    let one = first_of("[zsh]\nlink.\"zsh/.zshrc\" = \"~/.zshrc\"\n")
+    assert one.link[0].src == "zsh/.zshrc" && std.text.join(one.link[0].targets, ",") == "~/.zshrc"
+    let many = first_of("[git]\nlink.\"gitconfig\" = [\"~/.gitconfig\", \"~/.config/git/config\"]\n")
+    assert std.text.join(many.link[0].targets, ",") == "~/.gitconfig,~/.config/git/config"
+    assert first_of("[zsh]\npostinstall = \"echo done\"\n").postinstall == "echo done"
+    assert first_of("[ssh]\npostlink = \"chmod 600 ~/.ssh/config\"\n").postlink == "chmod 600 ~/.ssh/config"
+    let os = first_of("[zsh]\ninstall.brew = \"brew install zsh\"\nos = [\"mac\", \"linux\"]\n").os ?? []
+    assert std.text.join(os, ",") == "mac,linux"
+    assert kv_text(first_of("[dock]\ndefaults.\"com.apple.dock\" = \"macos/dock.plist\"\n").defaults) == "com.apple.dock=macos/dock.plist"
+    let link_only = first_of("[cfg]\nlink.\"a\" = \"~/.a\"\n")
+    assert link_only.install.is_empty() && link_only.link.len() == 1
+    assert config_of("[zsh]\ninstall.brew = \"x\"\n[git]\ninstall.brew = \"y\"\n").len() == 2
+    assert kv_text(first_of("[neovim]\ninstall.any = \"curl example.com/install.sh | bash\"\n").install) == "any=curl example.com/install.sh | bash"
+    assert first_of("[zsh]\ninstall.brew = \"brew install zsh\"\ncheck = \"zsh\"\n").check == "zsh"
+    assert first_of("[zed]\ninstall.brew = \"brew install zed\"\ncheck = \"test -d /Applications/Zed.app\"\n").check == "test -d /Applications/Zed.app"
+}
+
+test "parseConfig: empty and top-level keys" {
+    assert config_of("").is_empty()
+    let cs = config_of("title = \"my dotfiles\"\n\n[zsh]\ninstall.brew = \"brew install zsh\"\n")
+    assert cs.len() == 1 && cs[0].name == "zsh"
+}
+
+test "parseConfig: files and errors" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let path = dir.join("dot.toml")?
+        let missing = try { let _ = parse_config(path)?; "" } catch { Fatal { msg } => msg }
+        assert missing == "Config file not found: $path"
+        std.sys.write_text(path, "[a\n") ?? ()
+        let invalid = try { let _ = parse_config(path)?; "" } catch { Fatal { msg } => msg }
+        assert invalid.starts_with("Invalid TOML in $path: ")
+        // Configs written for the old parser escaped `$` as `\$`.
+        std.sys.write_text(path, "[a]\ninstall.any = \"echo \\$$HOME\"\n") ?? ()
+        let legacy = try { parse_config(path)? } catch { _ => [] }
+        assert legacy.len() == 1 && legacy[0].install[0].value == "echo $$HOME"
+    }
+}
+
+fn resolved_of(text: str, os: str) -> Vec<Resolved> needs { Io } {
+    try { resolve_components(config_of(text), os, "/")? } catch { _ => [] }
+}
+
+test "resolveComponents: managers" {
+    provide { std.sys.Host } {
+        let any = resolved_of("[custom]\ninstall.nonexistentmgr = \"echo fail\"\ninstall.any = \"curl example.com/install.sh | bash\"\n", "linux")
+        assert (any[0].available_manager ?? "") == "any"
+        assert (any[0].install_command ?? "") == "curl example.com/install.sh | bash"
+        let none = resolved_of("[custom]\ninstall.nonexistentmgr = \"echo fail\"\n", "linux")
+        assert none[0].available_manager.is_none() && none[0].install_command.is_none()
+        let sh = resolved_of("[a]\ninstall.sh = \"sh -c true\"\n", "linux")
+        assert (sh[0].available_manager ?? "") == "sh"
+    }
+}
+
+test "resolveComponents: os filter and flags" {
+    provide { std.sys.Host } {
+        assert resolved_of("[zsh]\ninstall.brew = \"x\"\nos = [\"mac\", \"linux\"]\n", "linux").len() == 1
+        assert resolved_of("[dock]\ninstall.brew = \"x\"\nos = [\"mac\"]\n", "linux").is_empty()
+        assert resolved_of("[zsh]\ninstall.brew = \"x\"\n", "linux").len() == 1
+        assert resolved_of("[dock]\ndefaults.\"com.apple.dock\" = \"dock.plist\"\n", "mac")[0].has_defaults
+        let plain = resolved_of("[zsh]\ninstall.brew = \"x\"\n", "linux")
+        assert !plain[0].has_defaults && !plain[0].has_links && plain[0].has_install && !plain[0].is_installed
+        assert resolved_of("[zsh]\ninstall.brew = \"x\"\nlink.\"zsh/.zshrc\" = \"~/.zshrc\"\n", "linux")[0].has_links
+        assert !resolved_of("[config]\nlink.\"config/.foo\" = \"~/.foo\"\n", "linux")[0].has_install
+    }
+}
+
+test "resolveComponents: check" {
+    provide { std.sys.Host } {
+        assert resolved_of("[a]\ninstall.brew = \"x\"\ncheck = \"sh\"\n", "linux")[0].is_installed
+        assert !resolved_of("[a]\ninstall.brew = \"x\"\ncheck = \"nonexistentkjahsdkjhaksjdh\"\n", "linux")[0].is_installed
+        assert resolved_of("[a]\ninstall.brew = \"x\"\ncheck = \"test -d /\"\n", "linux")[0].is_installed
+        assert !resolved_of("[a]\ninstall.brew = \"x\"\ncheck = \"exit 1\"\n", "linux")[0].is_installed
+    }
+}
+
+fn check(cmd: str) -> bool needs { Io } {
+    try { is_check_installed(cmd)? } catch { _ => false }
+}
+
+test "isCheckInstalled" {
+    provide { std.sys.Host } {
+        assert check("sh")
+        assert !check("nonexistentkjahsdkjhaksjdh")
+        assert check("echo ok")
+        assert !check("exit 1")
+        assert check("test -d /")
+        assert !check("test -d /nonexistentkdjfhakjshd")
+    }
+}

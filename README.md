@@ -82,7 +82,7 @@ defaults."com.apple.dock" = "dock.plist"  # macOS only
 
 ### Package managers
 
-No hardcoded list. dot checks `Bun.which(manager)` for each key in your config and picks the first one available. `any` is always the last resort.
+No hardcoded list. dot looks each key in your config up on your `PATH` and picks the first one available. `any` is always the last resort.
 
 ```toml
 [mise]
@@ -250,13 +250,19 @@ link."config/xremap/config.yml" = "~/.config/xremap/config.yml"
 
 ## Building from source
 
+dot is written in [Blood](https://blood-lang.org/). Install its toolchain (the version `package.blood` pins), then:
+
 ```bash
 git clone https://github.com/pablopunk/dot.git
 cd dot
-bun test        # run tests
-make build      # compile binary
+make test       # unit tests
+make e2e        # build, then test the binary end to end
+make build      # compile dist/dot
+make release    # size-optimized build that runs on any CPU of this architecture
 sudo make install
 ```
+
+The binary only needs the system C library: about 2 MB, against 160 MB for the old Bun build.
 
 ## Comparison
 

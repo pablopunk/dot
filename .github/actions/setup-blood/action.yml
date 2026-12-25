@@ -1,0 +1,27 @@
+name: setup-blood
+description: Installs the Blood toolchain that package.blood pins.
+inputs:
+  version:
+    description: Blood version (keep in step with `toolchain` in package.blood)
+    default: "0.0.23"
+runs:
+  using: composite
+  steps:
+    - if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${{ inputs.version }}/tools/install/install.sh" -o "$RUNNER_TEMP/blood-install.sh"
+        sh "$RUNNER_TEMP/blood-install.sh" --version "${{ inputs.version }}"
+        echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+    - if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $installer = Join-Path $env:RUNNER_TEMP "blood-install.ps1"
+        Invoke-WebRequest -UseBasicParsing "https://raw.githubusercontent.com/anomalyco/blood/v${{ inputs.version }}/tools/install/install.ps1" -OutFile $installer
+        & $installer -Version "${{ inputs.version }}"
+        Add-Content $env:GITHUB_PATH (Join-Path $env:LOCALAPPDATA "Programs\Blood\bin")
+    - shell: bash
+      run: blood --version
+    # Downloads the packages package.lock pins, and checks them against it.
+    - shell: bash
+      run: blood pkg fetch

@@ -1,0 +1,161 @@
+namespace dot
+
+/// `includes`/`indexOf`-style check that every unit of `q` appears in order in `c`.
+fn char_match(c: [u32], q: [u32]) -> bool {
+    let idx: i64 = 0
+    for i in 0..q.len() {
+        let one: Vec<u32> = [q[i]]
+        idx = index_of(c, one, idx.to_u64())
+        if idx == -1 {
+            return false
+        }
+        idx += 1
+    }
+    true
+}
+
+fn char_order_score(c: [u32], q: [u32]) -> i64 {
+    let score: i64 = 0
+    let idx: u64 = 0
+    for i in 0..q.len() {
+        let one: Vec<u32> = [q[i]]
+        let found = index_of(c, one, idx)
+        if found == -1 {
+            break
+        }
+        score += if found == idx.to_i64() { 2 } else { 1 }
+        idx = (found + 1).to_u64()
+    }
+    score
+}
+
+/// The comparator `fuzzyMatch` sorts with: negative when `a` goes first.
+fn fuzzy_cmp(a: str, b: str, lower: [u32]) -> i64 {
+    let al = utf16(js_lower(a))
+    let bl = utf16(js_lower(b))
+    let a_exact = units_eq(al, lower)
+    let b_exact = units_eq(bl, lower)
+    if a_exact && !b_exact {
+        return -1
+    }
+    if b_exact && !a_exact {
+        return 1
+    }
+    let a_sub = index_of(al, lower, 0)
+    let b_sub = index_of(bl, lower, 0)
+    if a_sub != -1 && b_sub == -1 {
+        return -1
+    }
+    if b_sub != -1 && a_sub == -1 {
+        return 1
+    }
+    if a_sub != -1 && b_sub != -1 {
+        if a_sub != b_sub {
+            return a_sub - b_sub
+        }
+        return js_len(a).to_i64() - js_len(b).to_i64()
+    }
+    let a_score = char_order_score(al, lower)
+    let b_score = char_order_score(bl, lower)
+    if b_score != a_score {
+        return b_score - a_score
+    }
+    js_len(a).to_i64() - js_len(b).to_i64()
+}
+
+/// Every candidate matching `query`: exact, then substring, then the letters in order,
+/// best first. Same results and order as the TypeScript `fuzzyMatch`.
+pub fn fuzzy_match(query: str, candidates: [str]) -> Vec<str> {
+    if query.is_empty() {
+        return candidates.to_vec()
+    }
+    if candidates.is_empty() {
+        return []
+    }
+    let lower = utf16(js_lower(query))
+    let all: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    // Exact matches are also substring matches, which are also in-order matches, so
+    // the union keeps them in that order.
+    for c in candidates {
+        if units_eq(utf16(js_lower(c)), lower) && seen.insert(c.clone()) {
+            all.push(c.clone())
+        }
+    }
+    for c in candidates {
+        if index_of(utf16(js_lower(c)), lower, 0) != -1 && seen.insert(c.clone()) {
+            all.push(c.clone())
+        }
+    }
+    for c in candidates {
+        if char_match(utf16(js_lower(c)), lower) && seen.insert(c.clone()) {
+            all.push(c.clone())
+        }
+    }
+    // A stable insertion sort, as Array.prototype.sort is stable.
+    let i: u64 = 1
+    while i < all.len() {
+        let j = i
+        while j > 0 && fuzzy_cmp(all[j - 1], all[j], lower) > 0 {
+            all.swap(j - 1, j)
+            j -= 1
+        }
+        i += 1
+    }
+    all
+}
+
+pub struct NameMatches {
+    pub found: Vec<str>,
+    pub missing: Vec<str>,
+}
+
+/// Resolves each query to the components it matches; unmatched queries are `missing`.
+pub fn resolve_component_names(queries: [str], available: [str]) -> NameMatches {
+    let found: Vec<str> = []
+    let missing: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for q in queries {
+        let matches = fuzzy_match(q, available)
+        if matches.is_empty() {
+            missing.push(q.clone())
+        } else {
+            for m in matches {
+                if seen.insert(m.clone()) {
+                    found.push(m.clone())
+                }
+            }
+        }
+    }
+    NameMatches { found, missing }
+}
+
+test "exact match comes first" {
+    let c: Vec<str> = ["neovim", "vim", "vimrc"]
+    let r = fuzzy_match("vim", c)
+    assert r.len() == 3
+    assert r[0] == "vim" && r[1] == "vimrc" && r[2] == "neovim"
+}
+
+test "letters in order match" {
+    let c: Vec<str> = ["neovim", "zsh", "node"]
+    let r = fuzzy_match("nvim", c)
+    assert r.len() == 1 && r[0] == "neovim"
+    let r2 = fuzzy_match("NEO", c)
+    assert r2.len() == 1 && r2[0] == "neovim"
+}
+
+test "empty query returns everything" {
+    let c: Vec<str> = ["b", "a"]
+    let r = fuzzy_match("", c)
+    assert r.len() == 2 && r[0] == "b"
+}
+
+test "resolve names splits found and missing" {
+    let c: Vec<str> = ["git", "lazygit", "zsh"]
+    let q: Vec<str> = ["git", "nope", "zsh"]
+    let r = resolve_component_names(q, c)
+    assert r.found.len() == 3
+    assert r.found[0] == "git" && r.found[1] == "lazygit" && r.found[2] == "zsh"
+    assert r.missing.len() == 1 && r.missing[0] == "nope"
+}

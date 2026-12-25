@@ -1,0 +1,91 @@
+namespace dot
+
+// The TypeScript build's parseArgs suite, case for case.
+
+fn args_summary(r: ParsedArgs) -> str {
+    let mode = match r.mode { .Interactive => "interactive", .Direct => "direct", .Meta => "meta" }
+    let meta = match r.meta { .None => "", .Help => " help", .Version => " version", .Upgrade => " upgrade" }
+    let out = "$mode$meta"
+    let lists: Vec<(str, str)> = [
+        ("i", std.text.join(r.install, ",")),
+        ("u", std.text.join(r.uninstall, ",")),
+        ("l", std.text.join(r.link, ",")),
+        ("pi", std.text.join(r.postinstall, ",")),
+        ("pl", std.text.join(r.postlink, ",")),
+    ]
+    for (k, v) in lists {
+        if !v.is_empty() {
+            out.push(" $k=$v")
+        }
+    }
+    if r.export_defaults { out.push(" export") }
+    if r.import_defaults { out.push(" import") }
+    if r.list { out.push(" list") }
+    if r.dry_run { out.push(" dry") }
+    if r.verbose { out.push(" verbose") }
+    if r.interactive_action is .Some(a) { out.push(" action=$a") }
+    out
+}
+
+fn parsed(args: [str]) -> str {
+    let v: Vec<str> = []
+    for a in args {
+        v.push(a.clone())
+    }
+    try { args_summary(parse_args(v)?) } catch { CliError { msg } => "error: $msg" }
+}
+
+test "parseArgs: modes and meta flags" {
+    let none: Vec<str> = []
+    assert parsed(none) == "interactive"
+    assert parsed(["--help"]) == "meta help"
+    assert parsed(["-h"]) == "meta help"
+    assert parsed(["--version"]) == "meta version"
+    assert parsed(["--upgrade"]) == "meta upgrade"
+    assert parsed(["--list"]) == "direct list"
+}
+
+test "parseArgs: actions with names" {
+    assert parsed(["-i", "zsh"]) == "direct i=zsh"
+    assert parsed(["--install", "zsh"]) == "direct i=zsh"
+    assert parsed(["-i", "zsh", "-i", "nvim"]) == "direct i=zsh,nvim"
+    assert parsed(["-u", "zsh"]) == "direct u=zsh"
+    assert parsed(["--uninstall", "zsh"]) == "direct u=zsh"
+    assert parsed(["-l", "git"]) == "direct l=git"
+    assert parsed(["--link", "git"]) == "direct l=git"
+    assert parsed(["--postinstall", "nvim"]) == "direct pi=nvim"
+    assert parsed(["--postlink", "ssh"]) == "direct pl=ssh"
+}
+
+test "parseArgs: defaults flags" {
+    assert parsed(["-e"]) == "direct export"
+    assert parsed(["--defaults-export"]) == "direct export"
+    assert parsed(["-I"]) == "direct import"
+    assert parsed(["--defaults-import"]) == "direct import"
+}
+
+test "parseArgs: modifiers" {
+    assert parsed(["--dry-run"]) == "interactive dry"
+    assert parsed(["-v"]) == "interactive verbose"
+    assert parsed(["-v", "-i", "zsh"]) == "direct i=zsh verbose"
+    assert parsed(["-vi", "zsh"]) == "direct i=zsh verbose"
+    assert parsed(["--dry-run", "-i", "nvim", "-v"]) == "direct i=nvim dry verbose"
+    assert parsed(["--install", "zsh", "--link", "git", "-v"]) == "direct i=zsh l=git verbose"
+    assert parsed(["-i", "zsh", "-v"]) == "direct i=zsh verbose"
+}
+
+test "parseArgs: bare names install" {
+    assert parsed(["omarchy"]) == "direct i=omarchy"
+    assert parsed(["omarc", "neovi"]) == "direct i=omarc,neovi"
+    assert parsed(["-v", "omarchy", "-l", "git", "--dry-run", "neovim"]) == "direct i=omarchy,neovim l=git dry verbose"
+}
+
+test "parseArgs: missing names and unknown flags" {
+    assert parsed(["--install"]).starts_with("error: ")
+    assert parsed(["-i"]).starts_with("error: ")
+    assert parsed(["-u"]) == "interactive action=uninstall"
+    assert parsed(["-l"]) == "interactive action=link"
+    assert parsed(["--postinstall"]) == "interactive action=postinstall"
+    assert parsed(["--unknown-flag"]).starts_with("error: ")
+    assert parsed(["-x"]).starts_with("error: ")
+}

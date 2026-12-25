@@ -4,34 +4,39 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_call:
 
+# Blood links natively, so every target builds on a runner of its own platform.
+# Intel macOS (darwin-x64) is left out: Blood 0.0.23 can't compile any program for
+# x86_64-apple-darwin ("unsupported relocation with subtraction expression" in its std).
+# Add `{ name: darwin-x64, os: macos-15, flags: "--target x86_64-apple-darwin" }` back
+# once a Blood release fixes that.
 jobs:
   build:
-    runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         target:
-          - { bun: bun-linux-x64, name: linux-x64 }
-          - { bun: bun-linux-arm64, name: linux-arm64 }
-          - { bun: bun-darwin-x64, name: darwin-x64 }
-          - { bun: bun-darwin-arm64, name: darwin-arm64 }
-          - { bun: bun-windows-x64, name: windows-x64 }
+          - { name: linux-x64, os: ubuntu-latest }
+          - { name: linux-arm64, os: ubuntu-24.04-arm }
+          - { name: darwin-arm64, os: macos-15 }
+          - { name: windows-x64, os: windows-latest, ext: ".exe" }
+    runs-on: ${{ matrix.target.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v1
-        with:
-          bun-version: 1.4.2
-      - run: |
-          bun install
-          EXT=""
-          if echo "${{ matrix.target.name }}" | grep -q windows; then EXT=".exe"; fi
-          bun build --compile \
-            --define 'process.env.DOT_VERSION="${{ github.ref_name }}"' \
-            --target=${{ matrix.target.bun }} \
-            src/index.ts \
-            --outfile dist/dot-${{ matrix.target.name }}${EXT}
-        
+      - uses: ./.github/actions/setup-blood
+      - name: build
+        shell: bash
+        env:
+          BLOOD_CPU: generic
+          VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || 'dev' }}
+        run: scripts/build.sh "dist/dot-${{ matrix.target.name }}${{ matrix.target.ext }}" "$VERSION" --release --opt z ${{ matrix.target.flags }}
+      - name: smoke test
+        shell: bash
+        run: |
+          "dist/dot-${{ matrix.target.name }}${{ matrix.target.ext }}" --version
+          "dist/dot-${{ matrix.target.name }}${{ matrix.target.ext }}" --help >/dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: dot-${{ matrix.target.name }}
-          path: dist/dot-${{ matrix.target.name }}${{ contains(matrix.target.name, 'windows') && '.exe' || '' }}
+          path: dist/dot-${{ matrix.target.name }}${{ matrix.target.ext }}

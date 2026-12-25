@@ -1,0 +1,117 @@
+namespace dot
+
+// The TypeScript build's interactive, git-hooks (publishableUrl) and utils suites.
+
+fn component_named(name: str) -> Component {
+    Component {
+        name: name.clone(),
+        install: [Kv { key: "brew", value: "brew install $name" }],
+        uninstall: [],
+        link: [],
+        postinstall: "",
+        postlink: "",
+        defaults: [],
+        os: .None,
+        check: "",
+    }
+}
+
+fn resolved_named(name: str) -> Resolved {
+    Resolved {
+        c: component_named(name),
+        available_manager: .Some("brew"),
+        install_command: .Some("brew install $name"),
+        has_defaults: false,
+        has_links: false,
+        has_install: true,
+        all_links_done: false,
+        is_installed: false,
+    }
+}
+
+fn checklist_names(items: [CheckboxItem]) -> str {
+    let names: Vec<str> = []
+    for i in items {
+        names.push(i.name.clone())
+    }
+    std.text.join(names, ",")
+}
+
+test "buildChecklist: items, availability and order" {
+    let two: Vec<Resolved> = [resolved_named("zsh"), resolved_named("git")]
+    let items = build_checklist(two)
+    assert checklist_names(items) == "git,zsh"
+    let none = resolved_named("zsh")
+    none.available_manager = .None
+    none.install_command = .None
+    let one: Vec<Resolved> = [move none]
+    assert build_checklist(one)[0].unavailable
+    let avail: Vec<Resolved> = [resolved_named("zsh")]
+    assert !build_checklist(avail)[0].unavailable
+}
+
+test "buildChecklist: done needs the check and the links" {
+    let both = resolved_named("rg")
+    both.c.check = "rg"
+    both.has_links = true
+    both.all_links_done = true
+    let l1: Vec<Resolved> = [both.clone()]
+    assert !build_checklist(l1)[0].is_done
+
+    let zsh = resolved_named("zsh")
+    zsh.c.check = "zsh"
+    zsh.is_installed = true
+    let ripgrep = both.clone()
+    ripgrep.c.name = "ripgrep"
+    let l2: Vec<Resolved> = [zsh.clone(), move ripgrep]
+    assert checklist_names(build_checklist(l2)) == "ripgrep,zsh"
+
+    let l3: Vec<Resolved> = [move zsh]
+    assert build_checklist(l3)[0].is_done
+
+    let links = resolved_named("cfg")
+    links.c.install = []
+    links.available_manager = .None
+    links.install_command = .None
+    links.has_install = false
+    links.has_links = true
+    links.all_links_done = true
+    let l4: Vec<Resolved> = [move links]
+    assert build_checklist(l4)[0].is_done
+}
+
+test "publishableUrl strips credentials and rejects local paths" {
+    assert (publishable_url("https://user:token@github.com/a/b.git\n") ?? "-") == "https://github.com/a/b.git"
+    assert (publishable_url("https://token@github.com/a/b") ?? "-") == "https://github.com/a/b"
+    assert (publishable_url("git@github.com:a/b.git") ?? "-") == "git@github.com:a/b.git"
+    assert (publishable_url("ssh://git@github.com/a/b") ?? "-") == "ssh://git@github.com/a/b"
+    assert (publishable_url("https://user:p@ss@github.com/a/b") ?? "-") == "https://github.com/a/b"
+    assert (publishable_url("ssh://git:secret@github.com:22/a/b") ?? "-") == "ssh://git@github.com:22/a/b"
+    assert publishable_url("https://github.com/a/b.git?access_token=x").is_none()
+    assert publishable_url("https://github.com/a/b.git#x").is_none()
+    assert publishable_url("C:\\repos\\b").is_none()
+    assert publishable_url("/home/me/b").is_none()
+    assert publishable_url("../b").is_none()
+    assert publishable_url("").is_none()
+}
+
+test "expandPath" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/home/user")
+        assert expand_path("~/.zshrc") == "/home/user/.zshrc"
+        assert expand_path("~/.foo/~/bar") == "/home/user/.foo/~/bar"
+        assert expand_path("/etc/hosts") == "/etc/hosts"
+        assert expand_path("") == ""
+        assert expand_path("~") == "/home/user"
+        std.sys.Env.Test.unset("HOME")
+        assert expand_path("~/file") == "~/file"
+    }
+}
+
+test "binaryExists" {
+    provide { std.sys.Host } {
+        assert which("sh").is_some()
+        assert which("nonexistentkjasdhfkjsdhf").is_none()
+        assert which("echo").is_some()
+    }
+}

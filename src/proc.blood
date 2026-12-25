@@ -1,0 +1,151 @@
+namespace dot
+
+/// An error dot doesn't handle where it happens. `main` prints it as `Fatal: <msg>`, like an
+/// uncaught exception in the TypeScript version.
+@derive(Show)
+pub struct Fatal {
+    pub msg: str,
+}
+
+/// The services almost everything in dot uses.
+pub bundle Io = { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env }
+
+/// Node's `code: description` for an I/O error kind.
+fn io_code(kind: std.sys.IoKind) -> str {
+    match kind {
+        .NotFound => "ENOENT: no such file or directory",
+        .Denied => "EACCES: permission denied",
+        .Exists => "EEXIST: file already exists",
+        .NotDir => "ENOTDIR: not a directory",
+        .IsDir => "EISDIR: illegal operation on a directory",
+        .Invalid => "EINVAL: invalid argument",
+        .NotEmpty => "ENOTEMPTY: directory not empty",
+        .TimedOut => "ETIMEDOUT: operation timed out",
+        .BrokenPipe => "EPIPE: broken pipe",
+        .UnexpectedEof => "EOF: unexpected end of file",
+        .WouldBlock => "EAGAIN: resource temporarily unavailable",
+        .Other(code) => "E$code: system error",
+    }
+}
+
+/// The message Node puts on a failed `syscall` of `path`, e.g.
+/// `ENOENT: no such file or directory, open '/x'`.
+pub fn io_message(e: std.sys.IoError, syscall: str, path: str) -> str {
+    "${io_code(e.kind)}, $syscall '$path'"
+}
+
+/// Same, for calls with two paths such as `rename` and `symlink`.
+pub fn io_message2(e: std.sys.IoError, syscall: str, a: str, b: str) -> str {
+    "${io_code(e.kind)}, $syscall '$a' -> '$b'"
+}
+
+pub fn fatal_io(e: std.sys.IoError, syscall: str, path: str) -> Fatal {
+    Fatal { msg: io_message(e, syscall, path) }
+}
+
+/// What a finished child left behind.
+pub struct RunOut {
+    pub code: i64,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+fn exit_code(e: std.sys.Exit) -> i64 {
+    match e {
+        .Code(code) => code.to_i64(),
+        .Signal(number) => 128 + number.to_i64(),
+        .Unknown => 1,
+    }
+}
+
+/// Whether dot itself was built for Windows.
+pub fn is_windows() -> bool {
+    std.os.target() == std.os.Os.Windows
+}
+
+/// Whether dot itself was built for macOS.
+pub fn is_macos() -> bool {
+    std.os.target() == std.os.Os.MacOs
+}
+
+/// `Bun.which`: the path of `name` on PATH, if any.
+pub fn which(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if name.is_empty() {
+        return .None
+    }
+    std.sys.which(name, .AllowScripts)
+}
+
+fn spawn_failed(e: std.sys.IoError, program: str) -> Fatal {
+    Fatal { msg: "${io_code(e.kind)}, posix_spawn '$program'" }
+}
+
+/// Starts `program args` and waits for it.
+pub fn run(program: str, args: [str], cwd: str, move env: Option<Vec<str>>, stdin: std.sys.StdinMode, stdout: std.sys.Stream, stderr: std.sys.Stream) -> RunOut needs { std.sys.Process } fails { Fatal } {
+    run_raw(program, args, cwd, move env, stdin, stdout, stderr, .None)?
+}
+
+fn run_raw(program: str, args: [str], cwd: str, move env: Option<Vec<str>>, stdin: std.sys.StdinMode, stdout: std.sys.Stream, stderr: std.sys.Stream, move raw_win: Option<str>) -> RunOut needs { std.sys.Process } fails { Fatal } {
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args: args.to_vec(),
+        cwd: cwd.clone(),
+        env: move env,
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        timeout_ns: 0,
+        raw_win_args: move raw_win,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin,
+        stdout: stdout.clone(),
+        stderr: stderr.clone(),
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let out = try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        child.close()?
+    } catch {
+        e => fail spawn_failed(e, program)
+    }
+    RunOut { code: exit_code(out.status), stdout: out.stdout, stderr: out.stderr }
+}
+
+/// The shell dot runs config commands with: bash when there is one, like the users wrote
+/// them for, else `/bin/sh`.
+fn posix_shell() -> str needs { std.sys.Env, std.sys.Fs } {
+    which("bash") ?? "/bin/sh"
+}
+
+/// Runs a config command with this terminal's stdin, so package managers can prompt and
+/// pipelines keep their input, and captures what it prints (`Bun.$` with `.quiet()`).
+pub fn run_shell(command: str) -> RunOut needs { Io } fails { Fatal } {
+    run_command(command, .Inherit)?
+}
+
+/// Runs a config command without stdin, for piped, non-interactive use.
+pub fn run_shell_no_stdin(command: str) -> RunOut needs { Io } fails { Fatal } {
+    run_command(command, .Null)?
+}
+
+fn run_command(command: str, stdin: std.sys.StdinMode) -> RunOut needs { Io } fails { Fatal } {
+    if is_windows() {
+        let shell = std.sys.Env.var_non_empty("ComSpec") ?? "cmd.exe"
+        let none: Vec<str> = []
+        return run_raw(shell, none, "", .None, stdin, .Capture, .Capture, .Some("/d /s /c \"$command\""))?
+    }
+    let args: Vec<str> = ["-c", command.clone()]
+    run(posix_shell(), args, "", .None, stdin, .Capture, .Capture)?
+}
+
+/// `check = "..."` with a space: a shell command that exits 0 when installed.
+pub fn check_command(check: str) -> bool needs { Io } fails { Fatal } {
+    let args: Vec<str> = ["-c", check.clone()]
+    run("sh", args, "", .None, .Null, .Null, .Null)?.code == 0
+}
+
+test "exit codes keep signals non-zero" {
+    assert exit_code(std.sys.Exit.Code { code: 3 }) == 3
+    assert exit_code(std.sys.Exit.Signal { number: 9 }) == 137
+}
